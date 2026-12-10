@@ -8,11 +8,12 @@
 //     longer poison it for 30 minutes
 //   • per-candidate headers (Referer/Cookie) survive into verification+download
 import config from '../config.js';
-import { liveProviders, recordStart, recordWin, recordFail } from './registry.js';
+import { liveProviders, recordStart, recordCancel, recordWin, recordFail } from './registry.js';
 import { rank } from './ranker.js';
 import { verify } from './verify.js';
 import { hedge } from './http.js';
 import cache from './cache.js';
+import diskCache from '../../../../lib/movies/diskCache.js';
 import { metrics } from './metrics.js';
 import { emit, EVENTS } from './events.js';
 import { log } from './log.js';
@@ -52,48 +53,51 @@ const withDeadline = (run, ms, label, parentSignal) => {
 // every mirror is having a bad minute. Fresh for 15 min, reusable for 6 h.
 const FRESH_MS = 15 * 60_000;
 const STALE_MS = 6 * 60 * 60_000;
-const tierCache = new Map();            // key -> { value, freshUntil, staleUntil }
+// Stored in SQLite (not a RAM Map) so workers share fresh + stale tier answers
+// and restarts never lose them.
 
 const tierKey = (tier, media, opts) =>
   `${tier}|${media.type}|${media.imdbId || media.tmdbId || media.title}|` +
   `${opts.season ?? ''}|${opts.episode ?? ''}|${opts.want ?? ''}`;
 
 function tierCacheGet(key) {
-  const hit = tierCache.get(key);
-  if (!hit) return { state: 'miss' };
-  const now = Date.now();
-  if (now < hit.freshUntil) return { state: 'fresh', value: hit.value };
-  if (now < hit.staleUntil) return { state: 'stale', value: hit.value };
-  tierCache.delete(key);
-  return { state: 'miss' };
+  const hit = diskCache.get('tiers', key);
+  if (!hit || !Array.isArray(hit.value)) return { state: 'miss' };
+  return Date.now() < Number(hit.freshUntil)
+    ? { state: 'fresh', value: hit.value }
+    : { state: 'stale', value: hit.value };
 }
 
 function tierCacheSet(key, value) {
   if (!value?.length) return;
-  if (tierCache.has(key)) tierCache.delete(key);
-  while (tierCache.size >= 300) tierCache.delete(tierCache.keys().next().value);
-  const now = Date.now();
-  tierCache.set(key, { value, freshUntil: now + FRESH_MS, staleUntil: now + STALE_MS });
+  diskCache.set('tiers', key, { value, freshUntil: Date.now() + FRESH_MS }, STALE_MS, { maxRows: 600 });
 }
 
 export function resetTierCache() {
-  tierCache.clear();
+  diskCache.clear('tiers');
 }
 
 async function runProviderSearch(p, media, opts, deadlineMs) {
+  if (opts.signal?.aborted) return [];
   recordStart(p.id);
   const started = Date.now();
+  const searchDeadline = started + Math.max(250, Number(deadlineMs) || config.tierTimeoutMs);
   try {
     const c = await withDeadline(
-      () => p.search(media, opts),
+      (searchSignal) => p.search(media, { ...opts, signal: searchSignal, deadline: searchDeadline }),
       deadlineMs,
       `${p.id} search`,
       opts.signal,
     );
+    if (opts.signal?.aborted) { recordCancel(p.id); return []; }
     recordWin(p.id, Date.now() - started);
     metrics.time(`lat.${p.id}`, Date.now() - started);
     return Array.isArray(c) ? c.filter(Boolean) : [];
   } catch (e) {
+    if (opts.signal?.aborted || e?.code === 'ABORTED') {
+      recordCancel(p.id);
+      return [];
+    }
     recordFail(p.id, e);
     rlog.debug(`${p.id} search failed · ${e.code || 'ERROR'} · ${e.message}`);
     return [];
@@ -105,6 +109,7 @@ async function runProviderSearch(p, media, opts, deadlineMs) {
  * Called alone before any fallback provider is contacted.
  */
 async function searchMovieBoxFirst(media, opts = {}) {
+  if (opts.signal?.aborted) return { attempted: false, candidates: [] };
   const skip = new Set((opts.exclude || []).map((x) => String(x || '').toLowerCase()));
   if (skip.has('moviebox')) return { attempted: false, candidates: [] };
 
@@ -117,6 +122,7 @@ async function searchMovieBoxFirst(media, opts = {}) {
 
   const t0 = Date.now();
   const cands = await runProviderSearch(mb, media, opts, deadline);
+  if (opts.signal?.aborted) return { attempted: true, candidates: [] };
   if (cands.length) {
     tierCacheSet(ck, cands);
     metrics.bump('search.ok');
@@ -136,6 +142,7 @@ async function searchMovieBoxFirst(media, opts = {}) {
 }
 
 async function searchTier(tier, media, opts = {}) {
+  if (opts.signal?.aborted) return [];
   const skip = new Set((opts.exclude || []).map((x) => String(x || '').toLowerCase()));
 
   // Rule 1–4: on Tier 3, always query MovieBox first (for both movies and series)
@@ -170,6 +177,7 @@ async function searchTier(tier, media, opts = {}) {
     deadline,
   );
 
+  if (opts.signal?.aborted) return [];
   const cands = results.flat().filter(Boolean);
   const ck = tierKey(cacheScope, media, opts);
   if (cands.length) tierCacheSet(ck, cands);
@@ -191,6 +199,94 @@ async function searchTier(tier, media, opts = {}) {
 
 const isTorrent = (c) => c.kind === 'torrent' || Boolean(c.magnet);
 
+// Query keys that only re-sign an otherwise identical CDN object. `t`/`ts` are
+// volatile ONLY as MovieBox's placeholder/timestamp values — `?t=full` vs
+// `?t=trailer` can name genuinely different objects on other CDNs.
+const VOLATILE_PARAMS = /^(sig|signature|sign|token|access_token|expires|exp|auth|hdnea|hdnts|policy|key-pair-id|x-[a-z0-9-]+)$/i;
+const isVolatileParam = (k, v) =>
+  VOLATILE_PARAMS.test(k) || (/^(t|ts)$/i.test(k) && /^(?:1|\d{9,13})$/.test(v));
+
+function canonicalLink(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    const kept = [...u.searchParams.entries()]
+      .filter(([k, v]) => !isVolatileParam(k, v))
+      .sort(([ak, av], [bk, bv]) => ak.localeCompare(bk) || av.localeCompare(bv));
+    const qs = new URLSearchParams(kept).toString();
+    return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${u.pathname}${qs ? `?${qs}` : ''}`;
+  } catch {
+    return String(rawUrl || '').split('#')[0];
+  }
+}
+
+/**
+ * Stable identity for ONE stream candidate (not a whole provider).
+ * MovieBox /play and /download URLs — or a refreshed JWT/sign query — for the
+ * same subject + dub variant + resolution collapse to one key, while other
+ * variants / qualities / providers remain eligible.
+ */
+export function candidateKey(c) {
+  if (!c) return '';
+  if (typeof c === 'string') {
+    if (/^(mag|hash|mb|url):/.test(c)) return c;
+    if (/^magnet:/i.test(c)) return `mag:${c}`;
+    if (/^https?:\/\//i.test(c)) return `url:${canonicalLink(c)}`;
+    return c;
+  }
+  if (c.candidateKey) return String(c.candidateKey);
+  const infoHash = c.hash || /(?:btih:)([a-zA-Z0-9]{32,40})/i.exec(c.magnet || '')?.[1];
+  if (c.magnet || infoHash || isTorrent(c)) {
+    return infoHash
+      ? `hash:${String(infoHash).toLowerCase()}:${c.fileIdx ?? ''}`
+      : `mag:${c.magnet}`;
+  }
+  if (c.subjectId || c.detailPath) {
+    return `mb:${String(c.provider || 'moviebox').toLowerCase()}:${c.subjectId || ''}:${c.detailPath || ''}:${c.quality || 0}:${c.kind || 'file'}`;
+  }
+  return c.url ? `url:${canonicalLink(c.url)}` : '';
+}
+
+export function toSkipSet(list) {
+  const set = new Set();
+  const items = typeof list === 'string' ? [list] : list || [];
+  for (const item of items) {
+    if (!item) continue;
+    if (typeof item === 'object') {
+      const k = candidateKey(item);
+      if (k) set.add(k);
+      if (item.url) set.add(item.url);
+      if (item.magnet) set.add(item.magnet);
+    } else {
+      const s = String(item);
+      set.add(s);
+      set.add(candidateKey(s));
+    }
+  }
+  return set;
+}
+
+function isSkipped(cand, skipSet) {
+  if (!skipSet?.size) return false;
+  const key = candidateKey(cand);
+  return Boolean(
+    (key && skipSet.has(key))
+    || (cand.url && skipSet.has(cand.url))
+    || (cand.magnet && skipSet.has(cand.magnet))
+  );
+}
+
+const carryMeta = (cand) => ({
+  candidateKey: candidateKey(cand),
+  dubbed: Boolean(cand.dubbed),
+  audioLabel: cand.audioLabel || null,
+  credit: cand.credit || null,
+  creditUrl: cand.creditUrl || null,
+  trustedOpen: cand.provider === 'openfilms' && cand.trustedOpen === true,
+  shortFilm: cand.provider === 'openfilms' && cand.shortFilm === true,
+  ...(cand.subjectId ? { subjectId: cand.subjectId } : {}),
+  ...(cand.detailPath ? { detailPath: cand.detailPath } : {}),
+});
+
 /** Turn one ranked candidate into a verified, downloadable source. */
 export async function resolveCandidate(cand, opts = {}) {
   // 1. obtain a direct link
@@ -211,6 +307,7 @@ export async function resolveCandidate(cand, opts = {}) {
       fileIdx: cand.fileIdx, season: opts.season, episode: opts.episode,
       sizeMB: cand.sizeMB, provider: cand.provider, title: cand.title,
       quality: cand.quality || opts.quality, verified: true,
+      ...carryMeta(cand),
     };
   } else {
     direct = { url: cand.url, kind: cand.kind || 'file', headers: cand.headers, sizeMB: cand.sizeMB };
@@ -227,8 +324,97 @@ export async function resolveCandidate(cand, opts = {}) {
     provider: cand.provider,
     title: cand.title,
     quality: cand.quality || opts.quality,
-    headers: { ...(cand.headers || {}), ...(direct.headers || {}) }
+    headers: { ...(cand.headers || {}), ...(direct.headers || {}) },
+    ...carryMeta(cand),
   };
+}
+
+/**
+ * Walk an already-ranked list of candidates, skipping only failed candidate
+ * identities (and explicitly excluded providers). Never trips a provider's
+ * circuit breaker for a single bad object.
+ */
+async function tryRankedCandidates(ranked, opts = {}, {
+  tier = 3,
+  perCandidateMs = 30_000,
+  cacheKey = null,
+  skipSet = new Set(),
+  excludeSet = new Set(),
+  maxCandidates = Infinity,
+} = {}) {
+  const reasons = [];
+  let configIssue = false;
+  let tried = 0;
+
+  for (const cand of ranked) {
+    if (tried >= maxCandidates) break;
+    const provId = String(cand.provider || '').toLowerCase();
+    if (excludeSet.has(provId) || isSkipped(cand, skipSet)) continue;
+    if (opts.signal?.aborted) {
+      reasons.push('aborted');
+      break;
+    }
+    if (opts.deadline && Date.now() > opts.deadline) {
+      reasons.push('time budget exceeded — stopped trying sources');
+      break;
+    }
+    tried += 1;
+    try {
+      const out = await withDeadline(
+        (signal) => resolveCandidate(cand, { ...opts, signal }),
+        perCandidateMs,
+        `${cand.provider} resolve`,
+        opts.signal,
+      );
+      if (cacheKey) cache.ndel(cacheKey);
+      metrics.bump(`tier.${tier}`);
+      metrics.bump('resolve.ok');
+      rlog.debug(`via ${cand.provider} · tier ${tier} · ${Math.round(out.sizeMB || 0)}MB`);
+      emit(EVENTS.RESOLVED, { provider: cand.provider, tier, sizeMB: out.sizeMB, title: cand.title });
+      return { out: { ...out, provider: cand.provider, tier }, tried, reasons, configIssue };
+    } catch (e) {
+      if (e.configIssue) configIssue = true;
+      reasons.push(`${cand.provider}: ${e.message}`);
+      metrics.bump('resolve.candFail');
+      emit(EVENTS.CANDIDATE_REJECTED, { provider: cand.provider, reason: e.message });
+      rlog.debug(`${cand.provider} candidate rejected · ${e.code || 'FAIL'} · ${e.message}`);
+      // UNSAFE_SOURCE blocks this URL before any request leaves (zero retries of
+      // it), not every other candidate; only caller abort/deadline stops the walk.
+      if (opts.signal?.aborted || e.code === 'ABORTED') {
+        return { out: null, tried, reasons, configIssue, fatalCode: e.code || 'ABORTED' };
+      }
+    }
+  }
+  return { out: null, tried, reasons, configIssue, fatalCode: opts.signal?.aborted ? 'ABORTED' : null };
+}
+
+/**
+ * Resolve an explicit candidate list (e.g. the exact candidates shown in the
+ * quality picker) without searching providers again.
+ */
+export async function resolveCandidates(cands, opts = {}) {
+  const ranked = Array.isArray(cands) ? cands : [];
+  const tier = Number(ranked[0]?.tier || opts.tier) || 3;
+  const perCandidateMs = Number(opts.perCandidateMs) || TIER_LIMITS[tier]?.perCandidateMs || 30_000;
+  const res = await tryRankedCandidates(ranked, opts, {
+    tier,
+    perCandidateMs,
+    cacheKey: opts.cacheKey || null,
+    skipSet: toSkipSet(opts.skipCandidates),
+    excludeSet: new Set((opts.exclude || []).map((x) => String(x || '').toLowerCase())),
+    maxCandidates: Number(opts.maxCandidates) || MAX_PER_TIER,
+  });
+  if (res.out) return res.out;
+  const err = Object.assign(
+    new Error(res.reasons.length ? res.reasons.join('\n') : 'no candidate available'),
+    {
+      code: res.fatalCode || (opts.signal?.aborted ? 'ABORTED' : 'CANDIDATES_EXHAUSTED'),
+      reasons: res.reasons,
+      tried: res.tried,
+      configIssue: res.configIssue,
+    },
+  );
+  throw err;
 }
 
 async function resolve(media, opts = {}) {
@@ -242,51 +428,36 @@ async function resolve(media, opts = {}) {
 
   const reasons = [];
   let sawCandidates = false;
+  let triedTotal = 0;
   let configIssue = false;
   let movieboxExhausted = false;
-  // A stream URL that failed *verification* (CDN refused a HEAD/range probe)
-  // is still worth one download attempt: verification is a guess, the transfer
-  // is the truth. Kept aside so a normal verified source always wins.
+  let fatalCode = null;
 
   const initialSkip = new Set((opts.exclude || []).map((x) => String(x || '').toLowerCase()));
+  const skipSet = toSkipSet(opts.skipCandidates);
 
   // ── Stage 1: MovieBox FIRST (applies equally to movies and series) ─────────
   // Always try MovieBox before calling any fallback stream or torrent provider.
-  if (!initialSkip.has('moviebox')) {
+  if (!initialSkip.has('moviebox') && !opts.signal?.aborted) {
     const mb = await searchMovieBoxFirst(media, opts);
     if (mb.attempted) movieboxExhausted = true;
     if (mb.candidates.length) {
       sawCandidates = true;
       // A playable MovieBox link takes precedence even when its resolution
-      // differs from the requested quality.
+      // differs from the requested quality; candidates that already failed this
+      // request are skipped individually instead of benching all of MovieBox.
       const mbRanked = rank(mb.candidates, opts);
-      const perCandMs = TIER_LIMITS[3]?.perCandidateMs || 30_000;
-      for (const cand of mbRanked) {
-        if (opts.deadline && Date.now() > opts.deadline) {
-          reasons.push('time budget exceeded — stopped trying sources');
-          break;
-        }
-        try {
-          const out = await withDeadline(
-            (signal) => resolveCandidate(cand, { ...opts, signal }),
-            perCandMs,
-            `${cand.provider} resolve`,
-            opts.signal,
-          );
-          cache.ndel(cacheKey);
-          metrics.bump('tier.3');
-          metrics.bump('resolve.ok');
-          rlog.debug(`${media.type} via ${cand.provider} · tier 3 · ${Math.round(out.sizeMB || 0)}MB`);
-          emit(EVENTS.RESOLVED, { provider: cand.provider, tier: 3, sizeMB: out.sizeMB, title: cand.title });
-          return { ...out, provider: cand.provider, tier: 3 };
-        } catch (e) {
-          if (e.configIssue) configIssue = true;
-          reasons.push(`${cand.provider}: ${e.message}`);
-          metrics.bump('resolve.candFail');
-          emit(EVENTS.CANDIDATE_REJECTED, { provider: cand.provider, reason: e.message });
-          rlog.debug(`${cand.provider} rejected · ${e.message}`);
-        }
-      }
+      const step = await tryRankedCandidates(mbRanked, opts, {
+        tier: 3,
+        perCandidateMs: TIER_LIMITS[3]?.perCandidateMs || 30_000,
+        cacheKey,
+        skipSet,
+      });
+      triedTotal += step.tried;
+      reasons.push(...step.reasons);
+      if (step.configIssue) configIssue = true;
+      if (step.fatalCode) fatalCode = step.fatalCode;
+      if (step.out) return step.out;
     }
   }
 
@@ -306,6 +477,7 @@ async function resolve(media, opts = {}) {
       : 'disabled by configuration';
 
   for (const tier of KEYLESS_TIERS) {
+    if (fatalCode || opts.signal?.aborted) break;
     if (tier[0] === 1 && !hasUnexcludedTorrentProvider) continue;
     if (tier[0] === 1 && !directTorrentAvailable) {
       reasons.push('direct torrent downloads unavailable');
@@ -318,44 +490,33 @@ async function resolve(media, opts = {}) {
     sawCandidates = true;
 
     const limits = TIER_LIMITS[tier[0]] || { candidates: MAX_PER_TIER, perCandidateMs: 30_000 };
-    const ranked = rank(raw, fallbackOpts).slice(0, limits.candidates);
-
-    for (const cand of ranked) {
-      if (opts.deadline && Date.now() > opts.deadline) {
-        reasons.push('time budget exceeded — stopped trying sources');
-        break;
-      }
-      try {
-        const out = await withDeadline(
-          (signal) => resolveCandidate(cand, { ...fallbackOpts, signal }),
-          limits.perCandidateMs,
-          `${cand.provider} resolve`,
-          opts.signal,
-        );
-        cache.ndel(cacheKey);                       // it exists after all
-        metrics.bump(`tier.${tier[0]}`);
-        metrics.bump('resolve.ok');
-        rlog.debug(`${media.type} via ${cand.provider} · tier ${tier[0]} · ${Math.round(out.sizeMB || 0)}MB`);
-        emit(EVENTS.RESOLVED, { provider: cand.provider, tier: tier[0], sizeMB: out.sizeMB, title: cand.title });
-        return { ...out, provider: cand.provider, tier: tier[0] };
-      } catch (e) {
-        if (e.configIssue) configIssue = true;
-        reasons.push(`${cand.provider}: ${e.message}`);
-        metrics.bump('resolve.candFail');
-        emit(EVENTS.CANDIDATE_REJECTED, { provider: cand.provider, reason: e.message });
-        rlog.debug(`${cand.provider} rejected · ${e.message}`);
-      }
-    }
+    const ranked = rank(raw, fallbackOpts);
+    const step = await tryRankedCandidates(ranked, fallbackOpts, {
+      tier: tier[0],
+      perCandidateMs: limits.perCandidateMs,
+      cacheKey,
+      skipSet,
+      excludeSet: fallbackSkip,
+      maxCandidates: limits.candidates,
+    });
+    triedTotal += step.tried;
+    reasons.push(...step.reasons);
+    if (step.configIssue) configIssue = true;
+    if (step.fatalCode) fatalCode = step.fatalCode;
+    if (step.out) return step.out;
   }
 
   metrics.bump('resolve.fail');
   emit(EVENTS.RESOLVE_FAIL, { media: media.title });
 
-  // Only remember a genuine "content not found"; a missing key / dead network is
-  // not the movie's fault and must not block a retry in 10 minutes.
-  if (sawCandidates && !configIssue) cache.nset(cacheKey);
+  // Only remember a genuine "content not found"; a missing key / dead network /
+  // caller-skipped candidates are not the movie's fault and must not block a retry.
+  if (sawCandidates && triedTotal > 0 && !configIssue && !fatalCode) cache.nset(cacheKey);
 
-  const fail = (msg) => Object.assign(new Error(msg), { movieboxExhausted });
+  const fail = (msg) => Object.assign(new Error(msg), {
+    movieboxExhausted,
+    ...(fatalCode ? { code: fatalCode } : {}),
+  });
 
   if (!sawCandidates) {
     if (hasUnexcludedTorrentProvider && !directTorrentAvailable) {
@@ -378,4 +539,7 @@ async function resolve(media, opts = {}) {
 }
 
 export { resolve, searchTier, searchMovieBoxFirst };
-export default { resolve, searchTier, searchMovieBoxFirst, resolveCandidate, resetTierCache };
+export default {
+  resolve, searchTier, searchMovieBoxFirst, resolveCandidate, resolveCandidates,
+  candidateKey, toSkipSet, resetTierCache,
+};

@@ -1,8 +1,11 @@
 const engine = require('../../lib/movies/adapter');
 const telemetry = require('../../lib/telemetry');
 
+// Fallback only: registry.table() already supplies canonical `rank` from
+// engine/core/reliability.js. Kept in lockstep by test-movies-phase2.js.
 const RELIABILITY_ORDER = [
   'moviebox',
+  'openfilms',
   'vidsrc',
   'vaplayer',
   'yts',
@@ -15,8 +18,10 @@ const RELIABILITY_ORDER = [
   'apibay',
 ];
 
-const rankOf = (id) => {
-  const idx = RELIABILITY_ORDER.indexOf(String(id || '').toLowerCase());
+const rankOf = (row) => {
+  const canonical = Number(row?.rank);
+  if (Number.isFinite(canonical) && canonical > 0) return canonical - 1;
+  const idx = RELIABILITY_ORDER.indexOf(String(row?.id || '').toLowerCase());
   return idx === -1 ? 999 : idx;
 };
 
@@ -43,7 +48,7 @@ const providersCommand = {
       const sorted = [...rows].sort((a, b) => {
         const healthDiff = stateScore(a.state) - stateScore(b.state);
         if (healthDiff !== 0) return healthDiff;
-        const rDiff = rankOf(a.id) - rankOf(b.id);
+        const rDiff = rankOf(a) - rankOf(b);
         if (rDiff !== 0) return rDiff;
         return Number(b.trust || 1) - Number(a.trust || 1);
       });

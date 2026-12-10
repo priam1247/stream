@@ -31,6 +31,7 @@ const mlog = log.child('media');
 
 // provider registration in strict reliability order (#1 moviebox first)
 import { searchCatalog as searchMovieBoxCatalog } from '../providers/stream/moviebox.js';
+import '../providers/stream/openfilms.js';
 import '../providers/stream/vidsrc.js';
 import '../providers/stream/vaplayer.js';
 import '../providers/torrent/yts.js';
@@ -90,13 +91,30 @@ export async function identify({ item = null, title, year, type = 'movie', tmdbI
 }
 
 // ── quality picker (what the source actually offers, with sizes) ──────────
-const PICK_QUALITIES = [2160, 1080, 720, 480];
+// Open-film masters include real non-ladder heights (240p, 360p, 405p), so any
+// sane video height is offered, not just 480/720/1080/2160.
+const MIN_PICK_HEIGHT = 144;
+const MAX_PICK_HEIGHT = 4320;
+const MAX_PICK_OPTIONS = 10;      // WhatsApp list-selector row ceiling
+const MAX_SOURCES_PER_OPTION = 8; // enough mirrors without bloating in-memory offers
+
+// Candidates kept on an option travel inside in-memory selections only; strip
+// ranker scratch fields and cap strings defensively.
+function portableCandidate(c) {
+  const out = {};
+  for (const [k, v] of Object.entries(c)) {
+    if (k === 'score' || k === 'preferred' || k === 'relRank') continue;
+    if (typeof v === 'function') continue;
+    out[k] = typeof v === 'string' && v.length > 4096 ? v.slice(0, 4096) : v;
+  }
+  return out;
+}
 
 /**
  * Ask the sources once and report which qualities exist and how big they are.
  * No download happens here, so the chat can be shown a menu with real sizes.
  *
- * @returns {Promise<{meta:object, options:Array<{quality:number,sizeMB:number,provider:string,candidates:number}>}>}
+ * @returns {Promise<{meta:object, options:Array<{quality:number,sizeMB:number,provider:string,candidates:number,sources:Array}>}>}
  */
 export async function qualityOptions({
   title, year, type = 'movie', tmdbId = null, imdbId = null, item = null,
@@ -124,21 +142,34 @@ export async function qualityOptions({
   const ranked = rank(cands, opts);
   const byQuality = new Map();
   for (const c of ranked) {
-    const q = Number(c.quality) || 0;
-    if (!PICK_QUALITIES.includes(q)) continue;
+    const q = Math.round(Number(c.quality) || 0);
+    if (q < MIN_PICK_HEIGHT || q > MAX_PICK_HEIGHT) continue;
     const sizeMB = Number(c.sizeMB) || 0;
     const seen = byQuality.get(q);
     if (!seen) {
-      byQuality.set(q, { quality: q, sizeMB, provider: c.provider, candidates: 1 });
+      byQuality.set(q, {
+        quality: q, sizeMB, provider: c.provider, candidates: 1,
+        dubbed: Boolean(c.dubbed), audioLabel: c.audioLabel || null,
+        dubs: c.dubbed && c.audioLabel ? [c.audioLabel] : [],
+        credit: c.credit || null,
+        sources: [portableCandidate(c)],
+      });
     } else {
       seen.candidates += 1;
-      // Keep the highest-reliability provider (`ranked` is sorted with MovieBox #1);
-      // only backfill sizeMB if the top candidate was an unsized HLS manifest.
+      // Keep the highest-reliability provider (`ranked` is sorted with MovieBox #1
+      // and original audio ahead of dubs); only backfill sizeMB if the top
+      // candidate was an unsized HLS manifest.
       if (!seen.sizeMB && sizeMB > 0) seen.sizeMB = sizeMB;
+      if (c.dubbed && c.audioLabel && !seen.dubs.includes(c.audioLabel)) seen.dubs.push(c.audioLabel);
+      if (!seen.credit && c.credit) seen.credit = c.credit;
+      if (seen.sources.length < MAX_SOURCES_PER_OPTION) seen.sources.push(portableCandidate(c));
     }
   }
 
-  return { meta, options: [...byQuality.values()].sort((a, b) => b.quality - a.quality) };
+  const options = [...byQuality.values()]
+    .sort((a, b) => b.quality - a.quality)
+    .slice(0, MAX_PICK_OPTIONS);
+  return { meta, options };
 }
 
 // ── quality ladder ─────────────────────────────────────────────────────────
@@ -156,19 +187,55 @@ export function qualityLadder(quality) {
   return [...new Set(out)];
 }
 
-async function resolveWithLadder(media, wantQuality, buildOpts, meta, season, episode) {
+const abortedError = (signal) =>
+  signal?.reason || Object.assign(new Error('resolve aborted'), { code: 'ABORTED' });
+
+async function resolveWithLadder(media, wantQuality, buildOpts, meta, season, episode, { option = null, signal = null } = {}) {
   // NOTE: the ladder start must come from the caller's requested quality — it
   // used to be read off `buildOpts` (a function), so every request silently
   // started at 720p and a 1080p/4K request was downgraded without saying so.
-  const want = Number(wantQuality) || 720;
+  const want = Number(wantQuality) || Number(option?.quality) || 720;
   const ladder = qualityLadder(want);
   const failures = [];
   let skipMovieBox = false;
   // One wall clock for the whole ladder: the old code gave every quality its
   // own full set of provider timeouts, so a failure could run for minutes.
   const deadline = Date.now() + (config.resolveBudgetMs || 120_000);
+  const wrap = (res, fallbackQ) => {
+    const resolvedQuality = Number(res.quality) || fallbackQ;
+    return {
+      ...res,
+      meta,
+      season,
+      episode,
+      quality: resolvedQuality,
+      requestedQuality: want,
+      downgraded: resolvedQuality !== want,
+    };
+  };
 
+  // 1. Picker handoff: when the user just chose from qualityOptions(), try the
+  // exact ranked candidates backing that menu row first — no second search,
+  // no re-ranking into a different quality, no re-trying failed candidates.
+  if (Array.isArray(option?.sources) && option.sources.length) {
+    if (signal?.aborted) throw abortedError(signal);
+    const pickQ = Number(option.quality) || want;
+    const pickOpts = { ...buildOpts(pickQ), quality: pickQ, want: pickQ, deadline };
+    try {
+      const ranked = rank(option.sources, pickOpts);
+      const picked = await resolver.resolveCandidates(ranked, pickOpts);
+      return wrap(picked, pickQ);
+    } catch (e) {
+      if (e.code === 'ABORTED' || e.code === 'UNSAFE_SOURCE' || signal?.aborted) throw e;
+      if (e.tried > 0) {
+        mlog.debug(`picked ${pickQ}p candidates failed verification (${e.tried} tried) — falling back to full resolve`);
+      }
+    }
+  }
+
+  // 2. Full tiered resolve across the quality ladder.
   for (const q of ladder) {
+    if (signal?.aborted) throw abortedError(signal);
     if (Date.now() > deadline) { failures.push(`${q}p: skipped (time budget)`); continue; }
     try {
       const baseOpts = buildOpts(q);
@@ -177,17 +244,9 @@ async function resolveWithLadder(media, wantQuality, buildOpts, meta, season, ep
         : baseOpts.exclude;
       const opts = { ...baseOpts, exclude, deadline };
       const res = await resolver.resolve(media, opts);
-      const resolvedQuality = Number(res.quality) || q;
-      return {
-        ...res,
-        meta,
-        season,
-        episode,
-        quality: resolvedQuality,
-        requestedQuality: want,
-        downgraded: resolvedQuality !== want,
-      };
+      return wrap(res, q);
     } catch (e) {
+      if (e.code === 'ABORTED' || e.code === 'UNSAFE_SOURCE' || signal?.aborted) throw e;
       if (e.movieboxExhausted) skipMovieBox = true;
       failures.push(`${q}p: ${e.message}`);
       if (e.fatal) break;                 // e.g. "no provider registered" — quality won't help
@@ -203,33 +262,43 @@ async function resolveWithLadder(media, wantQuality, buildOpts, meta, season, ep
 }
 
 // ── MOVIE ──────────────────────────────────────────────────────────────────
-export async function resolveMovie({ title, year, quality = 720, tmdbId = null, imdbId = null, item = null, exclude = null }) {
+export async function resolveMovie({
+  title, year, quality = 720, tmdbId = null, imdbId = null, item = null,
+  exclude = null, option = null, skipCandidates = [], signal = null,
+} = {}) {
   await boot();
+  if (signal?.aborted) throw abortedError(signal);
 
   const meta = await identify({ item, title, year, type: 'movie', tmdbId, imdbId });
 
   const media = { ...meta, type: 'movie' };
-  const res = await resolveWithLadder(media, quality, (q) => ({
+  const want = Number(option?.quality) || quality;
+  const res = await resolveWithLadder(media, want, (q) => ({
     quality: q, want: q, year: meta.year,
     query: `${meta.title} ${meta.year || ''} ${q}p`.trim(),
     old: isOld(meta.year),
     anime: metadata.looksAnime(meta),
     maxMB: config.maxDownloadMB,
-    exclude
-  }), meta, null, null);
+    exclude, skipCandidates, signal,
+  }), meta, null, null, { option, signal });
 
   return { ...res, meta };
 }
 
 // ── SERIES EPISODE ─────────────────────────────────────────────────────────
-export async function resolveEpisode({ title, year, season, episode, quality = 720, tmdbId = null, imdbId = null, item = null, exclude = null }) {
+export async function resolveEpisode({
+  title, year, season, episode, quality = 720, tmdbId = null, imdbId = null, item = null,
+  exclude = null, option = null, skipCandidates = [], signal = null,
+} = {}) {
   await boot();
+  if (signal?.aborted) throw abortedError(signal);
 
   const meta = await identify({ item, title, year, type: 'series', tmdbId, imdbId });
 
   const media = { ...meta, type: 'series' };
   const anime = metadata.looksAnime(meta);
-  const res = await resolveWithLadder(media, quality, (q) => ({
+  const want = Number(option?.quality) || quality;
+  const res = await resolveWithLadder(media, want, (q) => ({
     quality: q, want: q, year: meta.year,
     season, episode, wantSingleEpisode: true,
     query: anime ? `${meta.title} ${Number(episode)}` : episodeQuery(meta.title, meta.year, season, episode),
@@ -237,15 +306,19 @@ export async function resolveEpisode({ title, year, season, episode, quality = 7
     old: isOld(meta.year),
     anime,
     maxMB: config.maxDownloadMB,
-    exclude
-  }), meta, season, episode);
+    exclude, skipCandidates, signal,
+  }), meta, season, episode, { option, signal });
 
   return { ...res, meta, season, episode };
 }
 
 // ── SERIES SEASON (packs) ──────────────────────────────────────────────────
-export async function resolveSeason({ title, year, season, quality = 720, tmdbId = null, imdbId = null, item = null, exclude = null }) {
+export async function resolveSeason({
+  title, year, season, quality = 720, tmdbId = null, imdbId = null, item = null,
+  exclude = null, skipCandidates = [], signal = null,
+} = {}) {
   await boot();
+  if (signal?.aborted) throw abortedError(signal);
 
   const meta = await identify({ item, title, year, type: 'series', tmdbId, imdbId });
   const media = { ...meta, type: 'series' };
@@ -257,8 +330,8 @@ export async function resolveSeason({ title, year, season, quality = 720, tmdbId
     old: isOld(meta.year),
     anime: metadata.looksAnime(meta),
     maxMB: 1e9,
-    exclude
-  }), meta, season, null);
+    exclude, skipCandidates, signal,
+  }), meta, season, null, { signal });
 
   return { ...res, meta, season };
 }
@@ -272,7 +345,7 @@ export async function resolveSeason({ title, year, season, quality = 720, tmdbId
  * @param {{season?:number, episode?:number, lang?:string, dest?:string}} opts
  * @returns {Promise<{file:string, language:string}|null>}
  */
-export async function subtitles(meta, { season = null, episode = null, lang = 'en', dest = null } = {}) {
+export async function subtitles(meta, { season = null, episode = null, lang = 'en', dest = null, signal } = {}) {
   if (!meta) return null;
   try {
     const { fetchSubtitle } = await import('../providers/stream/moviebox.js');
@@ -282,7 +355,7 @@ export async function subtitles(meta, { season = null, episode = null, lang = 'e
       title: meta.title,
       year: meta.year,
     };
-    return await fetchSubtitle(media, { season, episode, lang, dest });
+    return await fetchSubtitle(media, { season, episode, lang, dest, signal });
   } catch (e) {
     mlog.debug(`subtitles · ${e.message}`);
     return null;

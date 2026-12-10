@@ -18,6 +18,7 @@ const { getTempDir, createTempFilePath, deleteTempFile, holdTemp } = require('..
 const diskSpace = require('../../lib/diskSpace');
 const { safeErrorMessage } = require('../../lib/userErrors');
 const { minPlaySeconds, assertFullLength } = require('../../lib/movies/length');
+const { shouldStopFailover, failedCandidateKey, creditLine } = require('../../lib/movies/failover');
 const logger = require('../../lib/logger');
 const log = logger('movie');
 
@@ -70,29 +71,32 @@ const shortError = (e, extra) =>
   });
 
 /**
- * Resolve + download, retrying with the failed provider excluded.
- * One dead CDN link used to end the command; now the engine walks on to the
- * next source instead of telling the user "no source".
+ * Resolve + download, skipping only the candidate that failed (not its whole
+ * provider) and reusing the quality picker's candidates before searching again.
  */
-async function fetchSource(meta, quality, attempts = 3) {
+async function fetchSource(meta, quality, attempts = 4, { option = null } = {}) {
   const exclude = [];
+  const skipCandidates = [];
   let lastErr = null;
 
   for (let i = 0; i < attempts; i++) {
     const resolved = await engine.resolveMovie({
-      item: meta, tmdbId: meta.tmdbId, title: meta.title, year: meta.year, quality, exclude,
+      item: meta, tmdbId: meta.tmdbId, title: meta.title, year: meta.year, quality,
+      exclude, option, skipCandidates,
     });
 
     if (MOVIES().dryRun) return { res: resolved, file: null };
 
     const sizeMB = Number(resolved.sizeMB) || 0;
-    if (sizeMB && sizeMB > host.maxDownloadMB()) return { res: resolved, file: null, tooBig: sizeMB };
+    const capMB = host.maxDownloadMB();
+    if (capMB > 0 && sizeMB && sizeMB > capMB) return { res: resolved, file: null, tooBig: sizeMB, capMB };
 
     if (resolved.kind === 'cache' && resolved.file && fs.existsSync(resolved.file)) {
       return { res: resolved, file: resolved.file, cached: true };
     }
 
-    const dest = await engine.targetFile(meta.title, meta.year, quality, null, null);
+    const targetQuality = resolved.quality || option?.quality || quality;
+    const dest = await engine.targetFile(meta.title, meta.year, targetQuality, null, null);
     let downloadedFile = dest;
     const reservation = diskSpace.reserveMovieSpace(getTempDir(), resolved.sizeMB, MOVIES(), {
       label: `movie:${meta.title}`,
@@ -105,18 +109,23 @@ async function fetchSource(meta, quality, attempts = 3) {
       // HLS sources may land as .ts (no ffmpeg on the host) — use the real path
       const file = downloadedFile = (saved && saved.file) || dest;
       const full = resolved.meta || meta;
-      await assertFullLength(file, full.runtime, 'movie');
+      await assertFullLength(file, full.runtime, 'movie', {
+        trustedShort: resolved.provider === 'openfilms' && resolved.trustedOpen === true,
+      });
       return { res: resolved, file, reservation, releaseHold };
     } catch (e) {
       reservation.release();
       releaseHold();
       lastErr = e;
-      log.warn(`${meta.title} ${quality}p · ${resolved.provider} download failed · ${e.message}`);
-      exclude.push(resolved.provider);
-      for (const f of new Set([downloadedFile, dest, dest.replace(/\.(mp4|mkv|ts|m4v)$/i, '') + '.ts'])) {
+      log.warn(`${meta.title} ${resolved.quality || quality}p · ${resolved.provider} download failed · ${e.code || 'FAIL'} · ${e.message}`);
+      for (const f of new Set([downloadedFile, dest, dest.replace(/\.(mp4|mkv|ts|m4v|mov)$/i, '') + '.ts'])) {
         try { fs.rmSync(f, { force: true }); } catch { /* ignore */ }
       }
-      if (exclude.length >= attempts) break;
+      if (shouldStopFailover(e)) throw e;
+      const key = failedCandidateKey(resolved);
+      if (key) skipCandidates.push(key);
+      else if (resolved.provider && !exclude.includes(resolved.provider)) exclude.push(resolved.provider);
+      if (i + 1 >= attempts) break;
     }
   }
   throw lastErr || new Error('no downloadable source found');
@@ -184,7 +193,11 @@ async function askQuality(sock, msg, extra, meta, job) {
   }
 
   if (!options.length) return deliver(sock, msg, extra, meta, job);   // nothing to choose from
-  if (options.length === 1) { job.quality = options[0].quality; return deliver(sock, msg, extra, meta, job); }
+  if (options.length === 1) {
+    job.quality = options[0].quality;
+    job.option = options[0];
+    return deliver(sock, msg, extra, meta, job);
+  }
 
   const ids = options.map((o) => `q${o.quality}`);
   const items = options.map((o) => ({ ...o, meta }));
@@ -216,6 +229,7 @@ async function askQuality(sock, msg, extra, meta, job) {
     ttlMs: 5 * 60 * 1000,
     run: (sock2, msg2, extra2, item) => {
       job.quality = item.quality;
+      job.option = item;
       return deliver(sock2, msg2, extra2, meta, job);
     },
   });
@@ -272,7 +286,7 @@ async function deliver(sock, msg, extra, meta, job) {
     const jobResult = await engine.enqueue(
       chatId,
       `movie ${meta.title} ${quality}p`,
-      () => fetchSource(meta, quality),
+      () => fetchSource(meta, quality, 4, { option: job.option || null }),
       { timeoutMs: MOVIES().jobTimeoutMs }
     );
 
@@ -287,18 +301,21 @@ async function deliver(sock, msg, extra, meta, job) {
     }
     if (jobResult.tooBig) {
       await react('❌');
-      return say(`❌ *${meta.title}* is ${jobResult.tooBig.toFixed(0)} MB — over the ${host.maxDownloadMB()} MB download cap.`);
+      const limit = Number(jobResult.capMB ?? host.maxDownloadMB()) || 0;
+      return say(limit > 0
+        ? `❌ *${meta.title}* is ${jobResult.tooBig.toFixed(0)} MB — over the ${limit} MB download cap.`
+        : `❌ *${meta.title}* (${jobResult.tooBig.toFixed(0)} MB) is larger than the allowed transfer limit.`);
     }
 
     log.info(`${meta.title} · ${res.provider} · ${res.quality || quality}p · ` +
       `${host.fmtMB(fs.statSync(file).size)} · ${Math.round((Date.now() - t0) / 1000)}s`);
 
     const shownQuality = res.quality || quality;
-    const note = res.downgraded ? ` (${shownQuality}p)` : '';
+    const note = res.downgraded && Number(shownQuality) !== Number(quality) ? ` _(no ${quality}p)_` : '';
     await host.deliver(sock, chatId, msg, {
       file,
       title: meta.title,
-      caption: `🎬 *${meta.title}${meta.year ? ` (${meta.year})` : ''}*\n${shownQuality}p${note} · ${host.fmtMB(fs.statSync(file).size)}`,
+      caption: `🎬 *${meta.title}${meta.year ? ` (${meta.year})` : ''}*\n${shownQuality}p${note} · ${host.fmtMB(fs.statSync(file).size)}${creditLine(res)}`,
     });
 
     await trySubtitles(sock, chatId, msg, meta);
@@ -320,6 +337,12 @@ async function deliver(sock, msg, extra, meta, job) {
     }
     if (e.code === 'NOT_ENOUGH_DISK') {
       return say(safeErrorMessage(e, { isOwner: Boolean(extra?.isOwner) }));
+    }
+    if (e.code === 'TOO_BIG') {
+      const limit = host.maxDownloadMB();
+      return say(limit > 0
+        ? `❌ ${matched} is larger than the ${limit} MB download cap.`
+        : `❌ ${matched} is larger than the allowed transfer limit.`);
     }
     await say(`❌ No source for ${matched}.${hint}`);
   } finally {
@@ -369,6 +392,7 @@ module.exports = {
   _parseArgs: parseArgs,
   _minPlaySeconds: minPlaySeconds,
   _assertFullLength: assertFullLength,
+  _fetchSource: fetchSource,
   _deliver: deliver,
   _offerChoices: offerChoices,
   _askQuality: askQuality,

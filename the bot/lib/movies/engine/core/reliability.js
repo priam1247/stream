@@ -1,12 +1,14 @@
 // engine/core/reliability.js — canonical provider reliability ranking.
 //
 // Ordered from fastest & most reliable to last-resort fallback:
-//   #1 moviebox — direct BFF CDN HTTP MP4 + subtitles, fast even on multi-GB files
-//   #2–#3       — direct/HLS stream CDNs
-//   #4–#11      — torrent indexers
+//   #1 moviebox  — direct BFF CDN HTTP MP4 + subtitles, fast even on multi-GB files
+//   #2 openfilms — exact-ID Opal/open-film HTTPS masters (movies only, behind MovieBox)
+//   #3–#4        — direct/HLS stream CDNs
+//   #5–#12       — torrent indexers
 
 export const PROVIDER_RELIABILITY_ORDER = [
   'moviebox',
+  'openfilms',
   'vidsrc',
   'vaplayer',
   'yts',
@@ -25,6 +27,7 @@ const RANK_INDEX = new Map(
 
 const BONUS_BY_ID = {
   moviebox: 36,
+  openfilms: 28,
   vidsrc: 16,
   vaplayer: 12,
   yts: 22,

@@ -603,10 +603,17 @@ test('torrent worker: the real worker loads in its own process, so the bot proce
 });
 
 // ─── provider list and removed commands ──────────────────────────────────────
-test('the movie engine registers exactly the 11 working providers', async () => {
+test('the movie engine registers exactly the 12 working providers, with openfilms movies-only behind MovieBox', async () => {
   const engine = await import(pathToFileURL(path.join(ROOT, 'lib/movies/engine/media/index.js')).href);
-  const names = [...(engine.registry.list ? engine.registry.list() : engine.registry.providers)].map((p) => p.id || p.name);
-  assert.deepEqual(names.sort(), ['apibay', 'eztv', 'knaben', 'moviebox', 'nyaa', 'solidtorrents', 'torrentio', 'torrentscsv', 'vaplayer', 'vidsrc', 'yts']);
+  const list = [...(engine.registry.list ? engine.registry.list() : engine.registry.providers)];
+  const names = list.map((p) => p.id || p.name);
+  assert.deepEqual(names.sort(), ['apibay', 'eztv', 'knaben', 'moviebox', 'nyaa', 'openfilms', 'solidtorrents', 'torrentio', 'torrentscsv', 'vaplayer', 'vidsrc', 'yts']);
+  const open = list.find((p) => (p.id || p.name) === 'openfilms');
+  assert.deepEqual(open.supports, ['movie']);
+  assert.equal(open.tier, 3);
+  const { PROVIDER_RELIABILITY_ORDER } = await import(pathToFileURL(path.join(ROOT, 'lib/movies/engine/core/reliability.js')).href);
+  assert.equal(PROVIDER_RELIABILITY_ORDER[0], 'moviebox');
+  assert.equal(PROVIDER_RELIABILITY_ORDER[1], 'openfilms');
   for (const gone of ['providers/ddl', 'core/mirrors.js']) assert.equal(fs.existsSync(path.join(ROOT, 'lib/movies/engine', gone)), false, `${gone} should stay removed`);
 });
 

@@ -235,6 +235,15 @@ module.exports = {
     const { resolveSeason } = await load();
     return resolveSeason(opts);
   },
+  /** Resolve an explicit ranked candidate list (e.g. from qualityOptions). */
+  async resolveCandidates(cands, opts) {
+    const { resolver } = await load();
+    return resolver.resolveCandidates(cands, opts);
+  },
+  async candidateKey(cand) {
+    const { resolver } = await load();
+    return resolver.candidateKey(cand);
+  },
 
   // ── files ───────────────────────────────────────────────────────────────
   /** boot the engine once, without installing process-wide signal handlers */
