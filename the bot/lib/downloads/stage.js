@@ -21,12 +21,19 @@ const { downloadPublicFile } = require('../publicMediaDownload');
 
 const MB = 1024 * 1024;
 
+/** Positive MB = configured cap; 0 (default) = uncapped. */
+const limitMB = (value, fallback = 0) => {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
+
 // prefix: recognised by lib/cleanup.js, so a crash can never strand the file
 // for long (boot sweep + age sweep both pick these names up).
 const KINDS = {
-  audio: { prefix: 'song', ext: 'mp3', mime: 'audio/mpeg', reserveMB: 40, timeoutMs: 5 * 60 * 1000, maxMB: () => Number(config.song?.maxMB) || 2000 },
-  video: { prefix: 'ytv', ext: 'mp4', mime: 'video/mp4', reserveMB: 250, timeoutMs: 20 * 60 * 1000, maxMB: () => Number(config.video?.maxMB) || 2000 },
-  image: { prefix: 'dl', ext: 'jpg', mime: 'image/jpeg', reserveMB: 20, timeoutMs: 2 * 60 * 1000, maxMB: () => 2000 },
+  audio: { prefix: 'song', ext: 'mp3', mime: 'audio/mpeg', reserveMB: 40, timeoutMs: 5 * 60 * 1000, maxMB: () => limitMB(config.song?.maxMB, 0) },
+  video: { prefix: 'ytv', ext: 'mp4', mime: 'video/mp4', reserveMB: 250, timeoutMs: 20 * 60 * 1000, maxMB: () => limitMB(config.video?.maxMB, 0) },
+  image: { prefix: 'dl', ext: 'jpg', mime: 'image/jpeg', reserveMB: 20, timeoutMs: 2 * 60 * 1000, maxMB: () => limitMB(process.env.IMAGE_MAX_MB, 0) },
 };
 
 const fail = (code, message, extra = {}) => Object.assign(new Error(message), { code, ...extra });
@@ -39,7 +46,10 @@ function stageError(error, maxMB) {
     return Object.assign(error, { userMessage: 'Server storage is temporarily full. Please try again in a few minutes.' });
   }
   if (code === 'TOO_BIG') {
-    return fail('TOO_BIG', 'Media exceeds the size limit', { userMessage: `That file is larger than the ${maxMB} MB limit.`, cause: error });
+    return fail('TOO_BIG', 'Media exceeds the size limit', {
+      userMessage: maxMB > 0 ? `That file is larger than the ${maxMB} MB limit.` : 'That file is larger than the allowed transfer limit.',
+      cause: error,
+    });
   }
   if (code === 'MEDIA_UNAVAILABLE') {
     return fail('MEDIA_UNAVAILABLE', 'Media is unavailable', { userMessage: 'The download link expired or is not available. Please try again.', cause: error });
@@ -81,7 +91,9 @@ function removeFile(file) {
  */
 async function withStagedMedia(urls, options = {}, send) {
   const spec = KINDS[options.kind] || KINDS.video;
-  const maxMB = Number(options.maxMB) || spec.maxMB();
+  const maxMB = options.maxMB !== undefined ? limitMB(options.maxMB, 0) : limitMB(spec.maxMB(), 0);
+  const maxBytes = maxMB > 0 ? Math.min(Number.MAX_SAFE_INTEGER, Math.round(maxMB * MB)) : Number.MAX_SAFE_INTEGER;
+  const reserveMB = limitMB(options.reserveMB, spec.reserveMB) || spec.reserveMB;
   const list = [...new Set((Array.isArray(urls) ? urls : [urls]).filter((u) => typeof u === 'string' && u))];
   if (!list.length) throw fail('NO_MEDIA', 'no media URL to download');
   const fetchFile = options.fetchFile || downloadPublicFile;
@@ -90,10 +102,9 @@ async function withStagedMedia(urls, options = {}, send) {
   const releaseHold = tempManager.holdTemp(path.basename(dest));
   let reservation = null;
   try {
-    // Reserve the enforced maximum, not a small guess. The streaming byte cap
-    // is applied only after bytes have landed on disk, so a smaller reservation
-    // would let concurrent jobs exceed the container quota.
-    reservation = diskSpace.reserveSpace(tempManager.getTempDir(), Math.max(spec.reserveMB, maxMB), {
+    // When uncapped, hold only the kind's working reservation (updated to the
+    // real byte count after download) — never an artificial 2 GB per song/video.
+    reservation = diskSpace.reserveSpace(tempManager.getTempDir(), maxMB > 0 ? Math.max(reserveMB, maxMB) : reserveMB, {
       label: `${options.kind || 'video'}:${options.label || 'media'}`,
       tagDir: path.dirname(dest),
       tagPrefix: path.basename(dest, path.extname(dest)),
@@ -104,7 +115,7 @@ async function withStagedMedia(urls, options = {}, send) {
     for (const url of list) {
       try {
         const result = await fetchFile(url, dest, {
-          maxBytes: maxMB * MB,
+          maxBytes,
           ...(Number.isSafeInteger(options.minBytes) && options.minBytes > 0 ? { minBytes: options.minBytes } : {}),
           timeoutMs: Number(options.timeoutMs) || spec.timeoutMs,
         });

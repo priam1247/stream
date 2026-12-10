@@ -77,6 +77,9 @@ async function downloadPublicFile(initialUrl, dest, {
   headers = {},
   onProgress,
   signal: parentSignal,
+  // Opt-in ONLY for engine CDN streams whose BFF issued a signed cookie/header.
+  // Even then they are sent to the initial origin ONLY, never across a redirect.
+  allowSignedHeaders = false,
 } = {}) {
   if (!Number.isSafeInteger(maxBytes) || !Number.isSafeInteger(minBytes) || minBytes < 1 || minBytes > maxBytes || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw fail('BAD_SOURCE', 'Invalid media download limits');
@@ -84,16 +87,23 @@ async function downloadPublicFile(initialUrl, dest, {
   // Some public media CDNs require a browser user agent or a public referer.
   // Never let a provider supply credentials or arbitrary request headers.
   const safeHeaders = {};
+  const signedHeaders = {};
+  const headerNames = { 'user-agent': 'User-Agent', referer: 'Referer' };
+  const signedNames = { cookie: 'Cookie', 'x-sign-header': 'X-Sign-Header' };
   for (const [key, value] of Object.entries(headers || {})) {
     const normalized = String(key).toLowerCase();
-    if (!['user-agent', 'referer'].includes(normalized) || typeof value !== 'string' ||
-        value.length > 1024 || /[\r\n]/.test(value)) continue;
-    safeHeaders[normalized === 'user-agent' ? 'User-Agent' : 'Referer'] = value;
+    if (typeof value !== 'string' || /[\r\n]/.test(value)) continue;
+    if (headerNames[normalized] && value.length <= 1024) {
+      safeHeaders[headerNames[normalized]] = value;
+    } else if (allowSignedHeaders && signedNames[normalized] && value.length <= 2048) {
+      signedHeaders[signedNames[normalized]] = value;
+    }
   }
   const hosts = allowedHosts ? new Set(allowedHosts.map((host) => String(host).toLowerCase())) : null;
   const timeoutSignal = AbortSignal.timeout(Math.min(Math.floor(timeoutMs), 2 ** 31 - 1));
   const signal = parentSignal ? AbortSignal.any([parentSignal, timeoutSignal]) : timeoutSignal;
   let current = safeUrl(initialUrl, hosts);
+  const initialOrigin = current.origin;
   let ownedFile = false;
   let rateRetries = 0;
 
@@ -105,7 +115,15 @@ async function downloadPublicFile(initialUrl, dest, {
         response = await request(current.href, {
           responseType: 'stream', timeout: 30000, signal, maxRedirects: 0,
           httpsAgent: agent, proxy: false, auth: null, decompress: false,
-          headers: { 'User-Agent': 'ZaFarBot/2.2 public media', Accept: '*/*', 'Accept-Encoding': 'identity', ...safeHeaders, ...credentialHeaders },
+          headers: {
+            'User-Agent': 'ZaFarBot/2.2 public media', Accept: '*/*', 'Accept-Encoding': 'identity',
+            ...safeHeaders,
+            ...(current.origin === initialOrigin ? signedHeaders : {}),
+            ...credentialHeaders,
+            // Same-origin signed CDN cookie is intentional when allowSignedHeaders is set;
+            // Authorization / Proxy-Authorization stay blocked on every hop.
+            ...(current.origin === initialOrigin && signedHeaders.Cookie ? { Cookie: signedHeaders.Cookie } : {}),
+          },
           validateStatus: () => true,
         });
         if (!response?.data || typeof response.data.destroy !== 'function') {

@@ -177,9 +177,9 @@ module.exports = {
    * @returns {Promise<{file:string, language:string}|null>}
    */
 
-  async subtitles(meta, { season = null, episode = null, lang = 'en', dest = null } = {}) {
+  async subtitles(meta, { season = null, episode = null, lang = 'en', dest = null, signal } = {}) {
     const { subtitles } = await load();
-    return subtitles(meta, { season, episode, lang, dest });
+    return subtitles(meta, { season, episode, lang, dest, signal });
   },
 
   async movieDetails(tmdbId) {

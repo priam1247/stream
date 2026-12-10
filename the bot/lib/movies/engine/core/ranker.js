@@ -22,7 +22,10 @@ export function isOld(year) {
 
 // continuous size score: peak inside the window, gentle falloff outside
 function sizeScore(sizeMB, win, maxMB, isFastCdn = false, isEpisode = false) {
-  if (isFastCdn && sizeMB > 0 && sizeMB <= (config.maxDownloadMB || maxMB)) {
+  const hardCapMB = config.maxDownloadMB > 0
+    ? config.maxDownloadMB
+    : (Number(maxMB) > 0 ? Number(maxMB) : 0);
+  if (isFastCdn && sizeMB > 0 && (!hardCapMB || sizeMB <= hardCapMB)) {
     return 35; // MovieBox direct CDN handles episode-sized and multi-GB files fast without penalty
   }
   const [rawLo, hi] = win;
@@ -33,7 +36,7 @@ function sizeScore(sizeMB, win, maxMB, isFastCdn = false, isEpisode = false) {
   const span = Math.max(1, hi - lo);
   const rel = dist / span;
   let s = rel <= 0.25 ? 0 : -15 - Math.min(30, rel * 25);
-  if (sizeMB > maxMB) s -= 25;
+  if (Number(maxMB) > 0 && sizeMB > Number(maxMB)) s -= 25;
   return s;
 }
 
@@ -82,9 +85,10 @@ export function rank(cands, opts = {}) {
       if (c.kind === 'hls' || !c.sizeMB) s += 10;
       else s += sizeScore(c.sizeMB, win, maxMB, provId === 'moviebox', episodeItem);
 
-      // codec + audio
+      // codec + audio: original audio leads silently; dubs sit behind it
       if (c.codec === config.preferCodec) s += 15;
-      if (c.audio?.some(a => config.audioPref.includes(a))) s += 12;
+      if (!c.dubbed && c.audio?.some(a => config.audioPref.includes(a))) s += 12;
+      if (c.dubbed) s -= 15;
 
       // per-episode torrents beat packs for single-episode requests
       if (config.preferEpisodeTorrent && opts.wantSingleEpisode) {
@@ -124,6 +128,7 @@ export function rank(cands, opts = {}) {
           const bDown = (b.quality || 0) <= want;
           if (aDown !== bDown) return aDown ? -1 : 1;
         }
+        if (Boolean(a.dubbed) !== Boolean(b.dubbed)) return a.dubbed ? 1 : -1;
         if ((a.kind === 'file') !== (b.kind === 'file')) return a.kind === 'file' ? -1 : 1;
       }
       if (b.score !== a.score) return b.score - a.score;

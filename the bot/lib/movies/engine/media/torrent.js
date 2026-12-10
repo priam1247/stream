@@ -139,7 +139,7 @@ export async function torrentToFile(magnet, dest, {
       ? 'no matching episode file found in torrent'
       : 'no video file in torrent');
     const sizeMB = Number(selected.length) / MB;
-    if (sizeMB > maxMB) throw new Error(`torrent file too big (${sizeMB.toFixed(0)}MB, cap ${maxMB}MB)`);
+    if (maxMB > 0 && sizeMB > maxMB) throw new Error(`torrent file too big (${sizeMB.toFixed(0)}MB, cap ${maxMB}MB)`);
 
     for (const file of files) file.deselect();
     selected.select();

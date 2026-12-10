@@ -149,8 +149,29 @@ function defaultQuality() {
   return Number(cfg().video && cfg().video.defaultQuality) || 720;
 }
 
+/** Positive MB = configured cap; 0 = no bot-imposed size cap. */
+function positiveCap(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 function maxDownloadMB() {
-  return Number(moviesCfg().maxDownloadMB) || 2000;
+  return positiveCap(moviesCfg().maxDownloadMB);
+}
+
+function maxSendMB() {
+  return positiveCap(moviesCfg().maxSendMB);
+}
+
+/**
+ * Byte ceiling for lib/publicMediaDownload (which requires a safe integer).
+ * Explicit positive maxBytes wins; otherwise configured MB cap; else uncapped.
+ */
+function byteCeiling(maxBytes) {
+  const explicit = Number(maxBytes);
+  if (Number.isFinite(explicit) && explicit > 0) return Math.min(Number.MAX_SAFE_INTEGER, Math.round(explicit));
+  const mb = maxDownloadMB();
+  return mb > 0 ? Math.min(Number.MAX_SAFE_INTEGER, Math.round(mb * MB)) : Number.MAX_SAFE_INTEGER;
 }
 
 function nm3u8dl() {
@@ -171,6 +192,7 @@ function capabilities() {
     ffmpeg: ffmpeg(),
     nm3u8dl: nm3u8dl(),
     maxDownloadMB: maxDownloadMB(),
+    maxSendMB: maxSendMB(),
     defaultQuality: defaultQuality(),
     send: 'document (same as .song/.paper)',
   };
@@ -199,7 +221,7 @@ async function hlsDownload(url, dest, {
   if (!n || typeof n.downloadHls !== 'function') {
     throw Object.assign(new Error('nm3u8dl helper unavailable'), { code: 'NO_NM3U8DL' });
   }
-  const cap = Number(maxBytes) || Math.round(maxDownloadMB() * MB);
+  const cap = byteCeiling(maxBytes);
   return n.downloadHls(url, dest, {
     headers,
     maxHeight,
@@ -225,12 +247,15 @@ async function download(url, dest, { headers = {}, maxBytes, onProgress, signal 
     throw new Error('download helper unavailable (lib/mediaTransfer.js)');
   }
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  const cap = Number(maxBytes) || maxDownloadMB() * MB;
+  const cap = byteCeiling(maxBytes);
 
   const res = await m.downloadToFile(url, dest, {
     headers,
     maxBytes: cap,
     signal,
+    // Engine candidates may carry a BFF-issued CDN signing cookie/header;
+    // lib/publicMediaDownload forwards those to the initial origin only.
+    allowSignedHeaders: Boolean(headers?.cookie || headers?.['x-sign-header']),
     onProgress: typeof onProgress === 'function'
       ? (p) => { try { onProgress(p.downloaded || 0, p.total || 0); } catch { /* ignore */ } }
       : undefined,
@@ -332,7 +357,7 @@ module.exports = {
   // paths
   tempDir, tempFile, cleanup, fmtMB,
   // media
-  sniff, safeName, ffmpeg, ffmpegPath, nm3u8dl, defaultQuality, maxDownloadMB,
+  sniff, safeName, ffmpeg, ffmpegPath, nm3u8dl, defaultQuality, maxDownloadMB, maxSendMB,
   download, hlsDownload, sendMedia, sendSubtitle, release,
   // delivery
   deliver,

@@ -3,8 +3,8 @@
  *
  * On Pterodactyl-style shared panels, `fs.statfsSync()` often reports the
  * underlying hypervisor node's free space (hundreds of GB) rather than the
- * container's 10 GB disk quota. We therefore guard against BOTH:
- *   1. The bot's own folder usage (`DISK_BUDGET_MB`, default 9000 MB ≈ 9 GB),
+ * container's real disk quota. We therefore guard with:
+ *   1. An optional bot-folder quota (`DISK_BUDGET_MB`, default 0 = no folder cap),
  *   2. Active per-job reservations so concurrent downloads cannot over-commit,
  *   3. `fs.statfsSync()` in case the host filesystem itself is genuinely low.
  */
@@ -96,8 +96,10 @@ function budgetMB(overrideBudgetMB) {
     const n = Number(overrideBudgetMB);
     return Number.isFinite(n) && n > 0 ? n : 0;
   }
-  const envVal = Number(process.env.DISK_BUDGET_MB ?? config.disk?.budgetMB ?? 9000);
-  return Number.isFinite(envVal) && envVal >= 0 ? envVal : 9000;
+  const raw = process.env.DISK_BUDGET_MB ?? config.disk?.budgetMB ?? 0;
+  if (raw === undefined || raw === null || raw === '') return 0;
+  const envVal = Number(raw);
+  return Number.isFinite(envVal) && envVal > 0 ? envVal : 0;
 }
 
 function statfsInfo(dir, statfsSync = fs.statfsSync) {
@@ -168,7 +170,7 @@ function reservationSnapshot() {
 
 
 /**
- * Full disk picture comparing the bot's 9 GB folder budget against `statfs`.
+ * Full disk picture comparing the optional folder budget against `statfs`.
  */
 function inspectDisk(dir = BOT_ROOT, { rootDir = BOT_ROOT, budget, statfsSync = fs.statfsSync } = {}) {
   const capMB = budgetMB(budget);
@@ -183,7 +185,7 @@ function inspectDisk(dir = BOT_ROOT, { rootDir = BOT_ROOT, budget, statfsSync = 
   // On shared Pterodactyl nodes statfs.totalMB is typically 100 GB – 4 TB even
   // on a 10 GB plan. Flag that explicitly so the boot log answers Phase 2 #5.
   const statfsSeesHostNode = Boolean(
-    capMB > 0 && sf.totalMB != null && sf.totalMB > capMB * 2
+    sf.totalMB != null && (capMB > 0 ? sf.totalMB > capMB * 2 : sf.totalMB > 64 * 1024)
   );
 
   return {

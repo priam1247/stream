@@ -90,7 +90,7 @@ const statusCommand = {
         `Uptime: ${minutes}m`,
         `Downloads: ${q.running} active`,
         `HLS: ${hlsLabel}`,
-        `Disk: ${d.folderUsedMB.toFixed(0)} / ${d.budgetMB} MB`,
+        `Disk: ${d.budgetMB > 0 ? `${d.folderUsedMB.toFixed(0)} / ${d.budgetMB} MB` : `${d.folderUsedMB.toFixed(0)} MB used · ${d.effectiveFreeMB != null && Number.isFinite(d.effectiveFreeMB) ? `${(d.effectiveFreeMB / 1024).toFixed(1)} GB free` : 'no cap'}`}`,
         `Temp: ${tempMB.toFixed(1)} MB`,
         `Completed: ${t.downloadsSuccess} ok · ${t.failedTotal} failed`,
       ].join('\n');

@@ -6,11 +6,11 @@
  * instead of the container's 10 GB quota.
  *
  * This guard:
- *   1. Logs both the bot's own folder size against `DISK_BUDGET_MB` (~9 GB) AND
- *      what `statfs` reports at boot so you can compare them against the panel.
- *   2. Checks folder usage every 60s and triggers normal or tight temp sweeps
- *      (never touching held active jobs, `session/`, or `database/`) before the
- *      container hits quota.
+ *   1. Logs the bot's own folder size, the optional `DISK_BUDGET_MB` (off by
+ *      default) AND what `statfs` reports at boot for comparison with the panel.
+ *   2. Checks every 60s and triggers normal or tight temp sweeps (never touching
+ *      held active jobs, `session/`, or `database/`) when the optional folder
+ *      budget is nearly used or `statfs` reports genuinely low free space.
  */
 
 'use strict';
@@ -19,8 +19,8 @@ const { inspectDisk, BOT_ROOT } = require('./diskSpace');
 const { cleanupOldFiles } = require('./cleanup');
 const log = require('./logger')('disk');
 
-const WARN_RATIO = 0.75;      // 75% (~6.75 GB of 9 GB) -> normal sweep
-const TIGHT_RATIO = 0.88;     // 88% (~7.9 GB of 9 GB)  -> tight temp cap sweep
+const WARN_RATIO = 0.75;      // 75% of optional DISK_BUDGET_MB -> normal sweep
+const TIGHT_RATIO = 0.88;     // 88% of optional DISK_BUDGET_MB -> tight temp cap sweep
 const CHECK_INTERVAL_MS = 60_000;
 
 let guardTimer = null;
@@ -44,17 +44,20 @@ function warnOnce(action, message) {
 }
 
 function formatBootComparison(info) {
-  const folderLine = `folder ${info.folderUsedMB.toFixed(1)} MB / ${info.budgetMB} MB budget` +
-    (info.budgetFreeMB != null ? ` (${(info.budgetFreeMB / 1024).toFixed(2)} GB left)` : '');
+  const hasBudget = Number(info.budgetMB) > 0;
+  const folderLine = hasBudget
+    ? `folder ${info.folderUsedMB.toFixed(1)} MB / ${info.budgetMB} MB budget` +
+      (info.budgetFreeMB != null ? ` (${(info.budgetFreeMB / 1024).toFixed(2)} GB left)` : '')
+    : `folder ${info.folderUsedMB.toFixed(1)} MB (no folder cap)`;
 
   if (info.statfsFreeMB == null) {
-    return `[DISK] ${folderLine} · statfs unavailable (using folder budget)`;
+    return `[DISK] ${folderLine} · statfs unavailable (${hasBudget ? 'using folder budget' : 'no folder cap; write errors still guarded'})`;
   }
 
   const freeGB = (info.statfsFreeMB / 1024).toFixed(1);
   const totalGB = info.statfsTotalMB != null ? (info.statfsTotalMB / 1024).toFixed(1) : '?';
   const verdict = info.statfsSeesHostNode
-    ? 'sees host node disk, NOT panel quota — enforcing folder budget'
+    ? (hasBudget ? 'sees host node disk, NOT panel quota — enforcing folder budget' : 'sees host node disk — set DISK_BUDGET_MB if the panel quota is smaller')
     : 'matches container quota';
 
   return `[DISK] ${folderLine} · statfs ${freeGB} GB free / ${totalGB} GB total (${verdict})`;
@@ -62,7 +65,23 @@ function formatBootComparison(info) {
 
 function checkOnce(opts = {}) {
   const info = inspectDisk(opts.dir || BOT_ROOT, opts);
-  if (!info.budgetMB) return { action: 'none', info };
+  if (!info.budgetMB) {
+    // No folder cap: still sweep temp if the real filesystem is running out.
+    const floor = Math.max(0, Number(opts.statfsFloorMB ?? process.env.MOVIE_MIN_FREE_MB ?? 800) || 0);
+    const freeNow = info.effectiveFreeMB ?? info.statfsFreeMB; // includes active worker reservations
+    if (floor > 0 && freeNow != null && freeNow < floor) {
+      warnOnce('tight-statfs', `free ${freeNow.toFixed(0)} MB < ${floor} MB floor — running tight temp sweep`);
+      maybeSweep({ maxMB: 256 });
+      return { action: 'tight', info };
+    }
+    if (floor > 0 && freeNow != null && freeNow < floor * 1.5) {
+      warnOnce('warn-statfs', `free ${freeNow.toFixed(0)} MB nearing ${floor} MB floor — sweeping old temp files`);
+      maybeSweep();
+      return { action: 'warn', info };
+    }
+    lastNotice = { action: '', at: 0 };
+    return { action: 'none', info };
+  }
 
   const committedMB = info.folderUsedMB + info.reservedMB;
   const ratio = committedMB / info.budgetMB;
@@ -87,7 +106,9 @@ function checkOnce(opts = {}) {
 
 function startDiskGuard(opts = {}) {
   const info = inspectDisk(opts.dir || BOT_ROOT, opts);
-  log.info(`${info.folderUsedMB.toFixed(0)} / ${info.budgetMB} MB used`);
+  log.info(info.budgetMB > 0
+    ? `${info.folderUsedMB.toFixed(0)} / ${info.budgetMB} MB used`
+    : `${info.folderUsedMB.toFixed(0)} MB used (no folder cap)`);
   log.debug(formatBootComparison(info));
 
   if (guardTimer) clearInterval(guardTimer);
