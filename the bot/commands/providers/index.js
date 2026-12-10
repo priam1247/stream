@@ -80,15 +80,11 @@ const statusCommand = {
       const minutes = Math.floor((stats.uptimeMs || 0) / 60000);
       const { tempUsage } = require('../../lib/cleanup');
       const { inspectDisk } = require('../../lib/diskSpace');
-      const nm3u8dl = require('../../lib/nm3u8dl');
       const getFfmpeg = require('../../lib/ffmpeg');
       const tempMB = tempUsage() / 1048576;
       const d = inspectDisk();
       const t = telemetry.snapshot();
-      const reDiag = nm3u8dl.diagnostics();
-      const hlsLabel = reDiag.available
-        ? `N_m3u8DL-RE (${reDiag.threads}t)`
-        : getFfmpeg.works() ? 'ffmpeg' : 'native';
+      const hlsLabel = getFfmpeg.works() ? 'native + local mux' : 'native';
 
       const text = [
         '📊 *Engine*',

@@ -68,11 +68,8 @@ function reloadRuntime() {
   }
 
   const freshHandler = require(path.join(ROOT, 'gateway', 'handler.js'));
-  if (!process.env.FAKE_YTDLP && !process.env.NM3U8DL_DISABLE_AUTOINSTALL) {
-    try {
-      require('./nm3u8dl').ensureInstalled({ quiet: true }).catch(() => {});
-    } catch { /* ignore */ }
-  }
+  // N_m3u8DL-RE downloads stay disabled: remote subprocess HLS cannot enforce
+  // per-hop DNS-pinned SSRF checks; HLS uses the guarded native engine.
   for (const fn of listeners) {
     try { fn(freshHandler); } catch { /* ignore */ }
   }

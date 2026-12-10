@@ -199,10 +199,9 @@ function capabilities() {
 }
 
 /**
- * High-speed parallel HLS/DASH download via `N_m3u8DL-RE` + `ffmpeg` muxing.
- * Throws `{ code: 'TOO_BIG' | 'ABORTED' }` on hard stops so the caller does not
- * waste time retrying oversized/cancelled jobs; any other failure allows the
- * engine to fall back seamlessly to `ffmpeg` or `downloadHlsNative`.
+ * Legacy `N_m3u8DL-RE` bridge. Remote-URI subprocess HLS is fail-closed
+ * (`NM3U8DL_SKIPPED` / `NM3U8DL_DISABLED` from `lib/nm3u8dl.js`); the engine
+ * downloads via guarded `downloadHlsNative` and only muxes local files.
  */
 async function hlsDownload(url, dest, {
   headers = {},

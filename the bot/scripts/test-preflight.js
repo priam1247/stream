@@ -467,7 +467,7 @@ test('ID3 reader handles UTF-16BE without mutating the supplied buffer', () => {
   assert.deepEqual(input, original);
 });
 
-test('native HLS fails closed on separate audio renditions instead of using an unguarded downloader', async () => {
+test('native HLS without a local muxer fails closed on separate audio renditions instead of using an unguarded downloader', async () => {
   const { hlsToFile } = await import(pathToFileURL(path.join(ROOT, 'lib/movies/engine/media/download.js')).href);
   const hits = [];
   const server = http.createServer((req, res) => {
@@ -484,10 +484,10 @@ test('native HLS fails closed on separate audio renditions instead of using an u
   const dest = path.join(TMP, 'separate-audio-fail-closed.mp4');
   try {
     await assert.rejects(
-      hlsToFile(`http://127.0.0.1:${server.address().port}/master`, dest, null, { maxHeight: 720, allowPrivateHosts: true }),
+      hlsToFile(`http://127.0.0.1:${server.address().port}/master`, dest, null, { maxHeight: 720, localMux: false, allowPrivateHosts: true }),
       /separate audio.*ffmpeg/i,
     );
-    assert.deepEqual(hits, ['/master'], 'must not fall back to an unguarded subprocess downloader');
+    assert.deepEqual(hits, ['/master'], 'without a local muxer it stops at the master instead of dropping audio or using an unguarded subprocess');
     assert.equal(fs.existsSync(dest), false);
   } finally {
     server.closeAllConnections();
@@ -763,11 +763,32 @@ test('native HLS decrypts an explicitly encrypted initialization map', async () 
   }
 });
 
-test('native HLS rejects unsupported byte ranges and changing initialization maps', async () => {
+test('native HLS parses byte ranges and changing initialization maps, and rejects malformed ranges', async () => {
   const { parseMedia } = await import(pathToFileURL(path.join(ROOT, 'lib/movies/engine/media/hls.js')).href);
-  assert.throws(() => parseMedia('#EXTM3U\n#EXT-X-BYTERANGE:500@0\nsegment.mp4', 'https://example.test/'), /byte.range/i);
-  assert.throws(() => parseMedia('#EXTM3U\n#EXT-X-MAP:URI="init",BYTERANGE="500@0"\nsegment.mp4', 'https://example.test/'), /byte.range/i);
-  assert.throws(() => parseMedia('#EXTM3U\n#EXT-X-MAP:URI="init1"\nsegment1\n#EXT-X-MAP:URI="init2"\nsegment2', 'https://example.test/'), /initialization|map/i);
+  const ranged = parseMedia([
+    '#EXTM3U',
+    '#EXT-X-MAP:URI="pack.mp4",BYTERANGE="500@0"',
+    '#EXT-X-BYTERANGE:1000@500',
+    'pack.mp4',
+    '#EXT-X-BYTERANGE:800',
+    'pack.mp4',
+    '#EXT-X-ENDLIST',
+  ].join('\n'), 'https://example.test/');
+  assert.deepEqual(ranged.initRange, { length: 500, offset: 0 });
+  assert.deepEqual(ranged.segments.map((s) => s.range), [
+    { length: 1000, offset: 500 },
+    { length: 800, offset: 1500 },
+  ]);
+  const firstMap = parseMedia('#EXTM3U\n#EXT-X-MAP:URI="pack",BYTERANGE="500"\n#EXT-X-BYTERANGE:200@500\npack\n#EXT-X-ENDLIST', 'https://example.test/');
+  assert.deepEqual(firstMap.initRange, { length: 500, offset: 0 });
+
+  const multi = parseMedia('#EXTM3U\n#EXT-X-MAP:URI="init1"\nsegment1\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="init2"\nsegment2\n#EXT-X-ENDLIST', 'https://example.test/');
+  assert.deepEqual(multi.plan.map((e) => `${e.type}:${e.url.split('/').pop()}`), ['map:init1', 'segment:segment1', 'map:init2', 'segment:segment2']);
+  assert.equal(multi.maps.length, 2);
+
+  assert.throws(() => parseMedia('#EXTM3U\n#EXT-X-BYTERANGE:abc\nsegment.mp4', 'https://example.test/'), /byte.range/i);
+  assert.throws(() => parseMedia('#EXTM3U\n#EXT-X-BYTERANGE:0@0\nsegment.mp4', 'https://example.test/'), /byte.range/i);
+  assert.throws(() => parseMedia('#EXTM3U\n#EXT-X-BYTERANGE:100\na.mp4\n#EXT-X-BYTERANGE:100\nb.mp4', 'https://example.test/'), /byte.range/i);
 });
 
 test('HLS playlists are bounded even when response size is unknown', async () => {
@@ -791,7 +812,7 @@ test('HLS playlists are bounded even when response size is unknown', async () =>
   }
 });
 
-test('ffmpeg HLS enforces the output cap even if it finishes before its watchdog', { timeout: 30000 }, async (t) => {
+test('HLS enforces the output cap under legacy MOVIE_HLS_ENGINE=ffmpeg (guarded native, never remote ffmpeg)', { timeout: 30000 }, async (t) => {
   const ffmpeg = require(path.join(ROOT, 'lib/ffmpeg'));
   if (!ffmpeg.works()) return t.skip('ffmpeg unavailable');
   const { hlsToFile } = await import(pathToFileURL(path.join(ROOT, 'lib/movies/engine/media/download.js')).href);

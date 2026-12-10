@@ -70,8 +70,9 @@ export function torrentInChild(magnet, dest, {
  * @param {{url:string, kind?:string, headers?:object}} res resolved source
  * @param {string} file destination path
  * @param {(got:number,total:number)=>void} [onProgress]
+ * @param {{signal?:AbortSignal|null, onAbort?:()=>boolean}} [options]
  */
-export async function download(res, file, onProgress) {
+export async function download(res, file, onProgress, { signal = null, onAbort } = {}) {
   if (!res?.url && !res?.magnet) throw new Error('nothing to download (no link)');
   if (res.kind === 'torrent') {
     return torrentDownloader(res.magnet || res.url, file, {
@@ -83,9 +84,12 @@ export async function download(res, file, onProgress) {
     });
   }
   if (res.kind === 'hls') {
-    return hlsToFile(res.url, file, onProgress, { headers: res.headers, maxHeight: res.quality });
+    return hlsToFile(res.url, file, onProgress, {
+      headers: res.headers, maxHeight: res.quality, signal, onAbort,
+      audioLang: res.audioLang || null,
+    });
   }
-  return httpToFile(res.url, file, { onProgress, headers: res.headers });
+  return httpToFile(res.url, file, { onProgress, headers: res.headers, signal, onAbort });
 }
 
 let torrentDownloader = torrentInChild;

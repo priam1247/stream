@@ -422,16 +422,16 @@ try { require('./lib/logger').banner([
 ]); } catch (error) { console.warn('Startup banner warning:', error.message); }
 
 // Report the optional local media tools without installing or repairing them at boot.
+// HLS always uses the guarded native downloader; ffmpeg (when verified) only
+// muxes already-downloaded local tracks. N_m3u8DL-RE stays disabled (SSRF).
 (() => {
   try {
   const ffmpeg = require('./lib/ffmpeg');
-  const nm3u8dl = require('./lib/nm3u8dl');
   const mediaLog = require('./lib/logger')('media');
-  if (!ffmpeg.works()) mediaLog.warn('ffmpeg unavailable; some media conversions will not work.');
+  const hasFfmpeg = ffmpeg.works();
+  if (!hasFfmpeg) mediaLog.warn('ffmpeg unavailable; some media conversions and separate-audio HLS muxing will not work.');
   else mediaLog.debug(`ffmpeg ${ffmpeg.version() || 'ready'}`);
-  nm3u8dl.ensureInstalled().then((bin) => {
-    mediaLog.debug(bin ? `N_m3u8DL-RE ${nm3u8dl.version() || 'ready'}` : 'N_m3u8DL-RE unavailable; using HLS fallback');
-  }).catch(() => {});
+  mediaLog.debug(`HLS: guarded native${hasFfmpeg ? ' + local-only ffmpeg mux' : ''}`);
   } catch (error) { console.warn('Media helper startup warning:', error.message); }
 })();
 

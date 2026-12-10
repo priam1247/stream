@@ -9,7 +9,9 @@
 //     unlink a file mid-transfer;
 //   • optional request headers (Referer/Cookie) for DDL hosts, and automatic
 //     retry/resume on a dropped connection;
-//   • HLS goes through ffmpeg with the same headers and a stall guard.
+//   • HLS goes through the guarded native downloader (shared publicFetch SSRF
+//     policy, byteranges, AES-128, disk-backed parts + stall guard); separate
+//     audio is muxed ONLY from already-downloaded local files when ffmpeg exists.
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -26,9 +28,8 @@ const formatBytes = (n) => {
 import { freeBytes, ensureDir, which, sanitize as sanitizeName } from '../utils/disk.js';
 import { emit, EVENTS } from '../core/events.js';
 import { metrics } from '../core/metrics.js';
-import { ffmpegPath, downloadFallback, hlsDownload } from '../host.js';
-import { downloadHlsNative, parseVariants, chooseVariant } from './hls.js';
-import { readPlaylist } from '../utils/httpBody.js';
+import { ffmpegPath, downloadFallback } from '../host.js';
+import { downloadHlsNative } from './hls.js';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { publicFetch } = require('../../../publicFetch');
@@ -40,159 +41,188 @@ export const sanitize = (name, q, s, e) => {
 };
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const stemOf = (dest) => dest.replace(/\.(mp4|mkv|ts|m4v|mov)$/i, '');
 
-/** Select one video variant and, when present, its separate audio rendition. */
-async function resolveFfmpegInputs(url, headers, maxHeight) {
-  if (!maxHeight) return { video: url };
+const isInside = (rootDir, file) => {
+  if (typeof file !== 'string' || !path.isAbsolute(file) || file.includes('\0')) return false;
+  const rel = path.relative(path.resolve(rootDir), path.resolve(file));
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+};
+
+const isRealRegularFile = (file) => {
   try {
-    const res = await publicFetch(url, {
-      headers: { 'user-agent': config.userAgent, accept: '*/*', ...headers },
-      signal: AbortSignal.timeout(12000),
-      redirect: 'follow',
-    });
-    if (!res.ok) { try { await res.body?.cancel(); } catch {} return { video: url }; }
-    const text = await readPlaylist(res);
-    if (!/#EXT-X-STREAM-INF/i.test(text)) return { video: url };
-    const base = res.url || url;
-    const chosen = chooseVariant(parseVariants(text, base), maxHeight);
-    if (!chosen?.url) return { video: url };
-    const validHttp = (value) => {
-      try { return /^https?:$/.test(new URL(value).protocol); } catch { return false; }
-    };
-    if (!validHttp(chosen.url)) throw new Error('invalid HLS variant URL');
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    return fs.realpathSync(file) === path.resolve(file);
+  } catch { return false; }
+};
 
-    const audio = text.split(/\r?\n/).filter((line) => {
-      if (!/^#EXT-X-MEDIA:/i.test(line) || !/(?:^|[:,])TYPE=AUDIO(?:,|$)/i.test(line)) return false;
-      return /(?:^|[:,])GROUP-ID="([^"]+)"/i.exec(line)?.[1] === chosen.audioGroup && /(?:^|[:,])URI="[^"]+"/i.test(line);
-    }).sort((a, b) => Number(/(?:^|[:,])DEFAULT=YES(?:,|$)/i.test(b)) - Number(/(?:^|[:,])DEFAULT=YES(?:,|$)/i.test(a)))[0];
-    const audioUri = audio && /(?:^|[:,])URI="([^"]+)"/i.exec(audio)?.[1];
-    const audioUrl = audioUri ? new URL(audioUri, base).toString() : null;
-    if (audioUrl && !validHttp(audioUrl)) throw new Error('invalid HLS audio URL');
-    return { video: chosen.url, ...(audioUrl ? { audio: audioUrl } : {}) };
-  } catch (error) {
-    if (error.code === 'TOO_BIG') throw error;
-    return { video: url };
-  }
+/**
+ * Local-files-only ffmpeg muxer for separate HLS audio renditions.
+ * Both inputs were already fetched through guarded native HLS and staged under
+ * `partsDir`; `outFile` is either under `partsDir` or the job's own `.tmp`
+ * sibling. ffmpeg is never given a URL and is restricted to `file,pipe`.
+ */
+export function createLocalMuxer(ffmpegBin, { execImpl = execFile, stallMs = config.downloadStallMs } = {}) {
+  if (!ffmpegBin) return null;
+  const idleLimit = Number(stallMs) > 0 ? Number(stallMs) : 90_000;
+  return async function muxLocalTracks({ videoFile, audioFile, outFile, partsDir, maxBytes = 0, signal, touch, onProgress, onAbort }) {
+    const refuse = () => { throw Object.assign(new Error('refused non-local HLS mux path'), { code: 'UNSAFE_SOURCE' }); };
+    if (typeof partsDir !== 'string' || !path.isAbsolute(partsDir)) refuse();
+    const realParts = fs.realpathSync(partsDir);
+    if (path.resolve(partsDir) !== realParts) refuse();
+    for (const input of [videoFile, audioFile]) {
+      if (!isInside(realParts, input) || !isRealRegularFile(input)) refuse();
+    }
+    const parentDir = path.dirname(realParts);
+    const stemMatch = /^(.*)\.hls-[A-Za-z0-9]{6}$/.exec(path.basename(realParts));
+    const stemBase = stemMatch?.[1] || '';
+    const outOk = isInside(realParts, outFile)
+      || (typeof outFile === 'string' && path.isAbsolute(outFile) && !outFile.includes('\0')
+        && path.dirname(path.resolve(outFile)) === parentDir
+        && Boolean(stemBase) && new RegExp(`^${stemBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.(?:mp4|mkv|ts|m4v|mov)\\.tmp$`, 'i').test(path.basename(outFile)));
+    if (!outOk) refuse();
+    try { if (fs.lstatSync(outFile).isSymbolicLink()) refuse(); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    const outFormat = /\.mkv\.tmp$/i.test(outFile) ? 'matroska' : 'mp4';
+    const args = [
+      '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+      '-protocol_whitelist', 'file,pipe', '-i', path.resolve(videoFile),
+      '-protocol_whitelist', 'file,pipe', '-i', path.resolve(audioFile),
+      '-map', '0:v:0', '-map', '1:a:0',
+      // mov/mp4 auto-inserts aac_adtstoasc for AAC and leaves AC-3/E-AC-3/MP3 intact.
+      '-c', 'copy', ...(outFormat === 'mp4' ? ['-movflags', '+faststart'] : []),
+      // `.tmp` hides the container extension, so declare the muxer explicitly.
+      '-f', outFormat,
+      path.resolve(outFile),
+    ];
+
+    try {
+      await new Promise((resolve, reject) => {
+        let settled = false;
+        let tick = null;
+        let lastSize = -1;
+        let lastChange = Date.now();
+        const finish = (err) => {
+          if (settled) return;
+          settled = true;
+          if (tick) clearInterval(tick);
+          signal?.removeEventListener('abort', onSignalAbort);
+          err ? reject(err) : resolve();
+        };
+        const killWith = (err) => {
+          // Settle with the real cause FIRST: killing ffmpeg immediately fires
+          // its exit callback with SIGKILL, which must never mask TOO_BIG/ABORT.
+          finish(err);
+          try { child.kill('SIGKILL'); } catch { /* already exited */ }
+        };
+        const onSignalAbort = () => killWith(signal.reason?.code === 'ABORTED'
+          ? signal.reason
+          : Object.assign(new Error('download aborted'), { code: 'ABORTED' }));
+        const child = execImpl(ffmpegBin, args, { maxBuffer: 1 << 22 }, (err, _stdout, stderr) => {
+          if (settled) return;
+          if (err) {
+            if (signal?.aborted || onAbort?.()) return finish(Object.assign(new Error('download aborted'), { code: 'ABORTED' }));
+            const detail = String(stderr || err.stderr || '')
+              .split('\n').map((l) => l.trim()).filter(Boolean).slice(-2).join(' | ').slice(0, 240);
+            return finish(new Error(`local HLS mux failed: ${detail || String(err.message || err).split('\n')[0]}`));
+          }
+          finish();
+        });
+        signal?.addEventListener('abort', onSignalAbort, { once: true });
+        if (signal?.aborted) return onSignalAbort();
+        tick = setInterval(() => {
+          if (onAbort?.()) return killWith(Object.assign(new Error('download aborted'), { code: 'ABORTED' }));
+          let size = -1;
+          try { size = fs.statSync(outFile).size; } catch { /* not written yet */ }
+          if (size >= 0 && size !== lastSize) {
+            lastSize = size;
+            lastChange = Date.now();
+            touch?.();
+            try { onProgress?.(size); } catch { /* progress is best effort */ }
+          }
+          if (maxBytes > 0 && size > maxBytes) {
+            return killWith(Object.assign(new Error('HLS stream larger than the cap'), { code: 'TOO_BIG' }));
+          }
+          if (Date.now() - lastChange > idleLimit) {
+            return killWith(Object.assign(new Error('local HLS mux stalled'), { code: 'HLS_STALLED' }));
+          }
+        }, Math.max(50, Math.min(1000, Math.ceil(idleLimit / 4))));
+        if (settled) clearInterval(tick); // injected execImpl may invoke cb synchronously
+        child.on?.('error', (err) => {
+          if (!settled) finish(err);
+        });
+      });
+      const bytes = fs.statSync(outFile).size;
+      if (maxBytes > 0 && bytes > maxBytes) {
+        throw Object.assign(new Error('HLS stream larger than the cap'), { code: 'TOO_BIG' });
+      }
+      return { file: outFile, bytes };
+    } catch (e) {
+      try { fs.rmSync(outFile, { force: true }); } catch { /* best effort */ }
+      throw e;
+    }
+  };
 }
 
-// HLS -> file, straight to disk.
-// 3-tier cascade:
-//   1. `N_m3u8DL-RE` (16 parallel segment threads + `ffmpeg` MP4 mux, honours `maxHeight`)
-//   2. `ffmpeg` HLS remux (honours `maxHeight` on muxed master playlists)
-//   3. `downloadHlsNative` (pure Node.js segment concatenation + AES-128 decryption)
-export async function hlsToFile(url, dest, onProgress, { headers = {}, maxHeight, onAbort, allowPrivateHosts = false } = {}) {
+const isExecutableFile = (file) => {
+  try {
+    if (!path.isAbsolute(file) || !fs.statSync(file).isFile()) return false;
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch { return false; }
+};
+
+async function resolveLocalMuxer(options) {
+  if (typeof options.muxer === 'function') return options.muxer;
+  if (options.localMux === false) return null;
+  const fromHost = await ffmpegPath();
+  const bin = isExecutableFile(fromHost)
+    ? fromHost
+    : await which(typeof fromHost === 'string' && fromHost.trim() ? path.basename(fromHost) : 'ffmpeg');
+  return bin ? createLocalMuxer(bin, { stallMs: options.stallMs ?? config.downloadStallMs }) : null;
+}
+
+/**
+ * HLS -> file, straight to disk via the guarded native downloader.
+ *
+ * Remote-URI subprocess HLS (`N_m3u8DL-RE`, `ffmpeg -i https://…`) stays
+ * fail-closed: those tools chase arbitrary playlist/key/redirect URIs without
+ * per-request DNS pinning. Native fetches every playlist, key, init map and
+ * segment through shared `publicFetch`; when a master splits audio into its own
+ * rendition and a verified ffmpeg exists, ONLY the two already-downloaded local
+ * track files are handed to `createLocalMuxer` (`-protocol_whitelist file,pipe`).
+ */
+export async function hlsToFile(url, dest, onProgress, {
+  headers = {}, maxHeight, onAbort, signal = null, allowPrivateHosts = false,
+  localMux = true, muxer = null, stallMs = config.downloadStallMs, audioLang = null,
+} = {}) {
   ensureDir(path.dirname(dest));
   cache.markActive(dest);
+  const stem = stemOf(dest);
+  const candidates = new Set([dest, `${stem}.ts`, `${stem}.mp4`, `${dest}.tmp`, `${stem}.ts.tmp`, `${stem}.mp4.tmp`]);
   const activePaths = new Set([dest]);
   emit(EVENTS.DOWNLOAD_START, { dest });
 
-  // hard cap so a runaway playlist can never eat the host's disk
+  // Exact byte ceiling shared with HTTP downloads (0 = uncapped).
   const maxBytes = Math.round(config.maxDownloadMB * config.downloadCapFactor * 1048576);
-  // HLS subprocess tools follow arbitrary playlist URIs. Use the guarded native
-  // downloader until every subprocess URI can be independently constrained.
-  const hlsMode = 'native';
 
   try {
-    // ── Tier 1: N_m3u8DL-RE parallel segment downloader + ffmpeg MP4 muxer ──
-    if (hlsMode !== 'ffmpeg' && hlsMode !== 'native' && hlsMode !== 'off') {
-      const viaRe = await hlsDownload(url, dest, {
-        headers,
-        maxHeight,
-        maxBytes,
-        stallMs: config.downloadStallMs,
-        onProgress,
-        onAbort,
-      });
-      if (viaRe && viaRe.bytes > 0) {
-        metrics.bump('download.bytes', {}, viaRe.bytes);
-        emit(EVENTS.DOWNLOAD_DONE, { dest: viaRe.file, bytes: viaRe.bytes });
-        return { bytes: viaRe.bytes, file: viaRe.file, engine: 'nm3u8dl-re' };
-      }
-    }
-
-    // ── Tier 2: ffmpeg HLS remux ────────────────────────────────────────────
-    const ffmpeg = hlsMode === 'native' ? null : ((await ffmpegPath()) || await which('ffmpeg'));
-    if (ffmpeg) {
-      const inputs = await resolveFfmpegInputs(url, headers, maxHeight);
-      const headerLines = Object.entries({ 'User-Agent': config.userAgent, ...headers })
-        .filter(([k, v]) => /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(String(k)) && !/[\r\n]/.test(String(v)))
-        .map(([k, v]) => `${k}: ${String(v)}`)
-        .join('\r\n');
-      const inputArgs = (input) => [
-        '-headers', `${headerLines}\r\n`,
-        '-user_agent', config.userAgent,
-        '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '10',
-        '-i', input,
-      ];
-
-      try {
-        await new Promise((resolve, reject) => {
-          const p = execFile(ffmpeg, [
-            '-y', '-hide_banner', '-loglevel', 'error',
-            ...inputArgs(inputs.video),
-            ...(inputs.audio ? [...inputArgs(inputs.audio), '-map', '0:v:0', '-map', '1:a:0'] : []),
-            '-c', 'copy', '-bsf:a', 'aac_adtstoasc',
-            '-movflags', '+faststart',
-            dest
-          ], { maxBuffer: 1 << 24 });
-
-          let lastSize = 0, lastChange = Date.now();
-          const tick = setInterval(() => {
-            if (onAbort?.()) {
-              clearInterval(tick);
-              try { p.kill('SIGKILL'); } catch {}
-              return reject(Object.assign(new Error('download aborted'), { code: 'ABORTED' }));
-            }
-            try {
-              const s = fs.statSync(dest).size;
-              if (maxBytes > 0 && s > maxBytes) {
-                clearInterval(tick);
-                try { p.kill('SIGKILL'); } catch {}
-                return reject(Object.assign(new Error('HLS stream larger than the cap'), { code: 'TOO_BIG' }));
-              }
-              if (s !== lastSize) { lastSize = s; lastChange = Date.now(); onProgress?.(s, 0); }
-              else if (Date.now() - lastChange > config.downloadStallMs) {
-                clearInterval(tick);
-                try { p.kill('SIGKILL'); } catch {}
-                return reject(new Error('HLS stream stalled (no data) — link expired?'));
-              }
-            } catch { /* file not created yet */ }
-          }, 4000);
-
-          p.on('error', (e) => { clearInterval(tick); reject(e); });
-          p.on('close', (c) => { clearInterval(tick); c === 0 ? resolve() : reject(new Error(`ffmpeg exited ${c}`)); });
-        });
-
-        const bytes = fs.statSync(dest).size;
-        if (maxBytes > 0 && bytes > maxBytes) {
-          throw Object.assign(new Error('HLS stream larger than the cap'), { code: 'TOO_BIG' });
+    const activeMuxer = await resolveLocalMuxer({ localMux, muxer, stallMs });
+    const wrappedProgress = typeof onProgress === 'function'
+      ? (done, total, bytes) => {
+          const estTotal = total > 0 && done > 0 ? Math.round((bytes / done) * total) : 0;
+          onProgress(bytes, estTotal);
         }
-        if (bytes >= 10 * 1024) {
-          metrics.bump('download.bytes', {}, bytes);
-          emit(EVENTS.DOWNLOAD_DONE, { dest, bytes });
-          return { bytes, file: dest, engine: 'ffmpeg' };
-        }
-        try { fs.rmSync(dest, { force: true }); } catch { /* ignore */ }
-      } catch (ffErr) {
-        try { fs.rmSync(dest, { force: true }); } catch { /* ignore */ }
-        if (ffErr?.code === 'TOO_BIG' || ffErr?.code === 'ABORTED') throw ffErr;
-        // Any other ffmpeg HLS failure falls through to pure-JS segment fetch
-      }
-    }
-
-    // ── Tier 3: pure Node.js segment concatenation + AES-128 decryption ─────
+      : undefined;
     let got;
     try {
-      const wrappedProgress = typeof onProgress === 'function'
-        ? (done, total, bytes) => {
-            const estTotal = total > 0 && done > 0 ? Math.round((bytes / done) * total) : 0;
-            onProgress(bytes, estTotal);
-          }
-        : undefined;
-      got = await downloadHlsNative(url, dest, { headers, onProgress: wrappedProgress, onAbort, maxHeight, maxBytes, allowPrivateHosts });
+      got = await downloadHlsNative(url, dest, {
+        headers, onProgress: wrappedProgress, onAbort, signal, maxHeight, maxBytes,
+        allowPrivateHosts, stallMs, muxer: activeMuxer, audioLang,
+      });
     } catch (e) {
       // never leave a half-written stream behind for the next retry to resume
-      for (const f of [dest, dest.replace(/\.(mp4|mkv|ts|m4v)$/i, '') + '.ts']) {
+      for (const f of candidates) {
         try { fs.rmSync(f, { force: true }); } catch { /* ignore */ }
       }
       throw e;
@@ -200,7 +230,7 @@ export async function hlsToFile(url, dest, onProgress, { headers = {}, maxHeight
     if (got.file !== dest) { cache.markActive(got.file); activePaths.add(got.file); }
     metrics.bump('download.bytes', {}, got.bytes);
     emit(EVENTS.DOWNLOAD_DONE, { dest: got.file, bytes: got.bytes });
-    return { bytes: got.bytes, file: got.file, native: true, engine: 'native' };
+    return { bytes: got.bytes, file: got.file, native: true, engine: got.muxed ? 'native+local-mux' : 'native', variant: got.variant };
   } finally {
     for (const file of activePaths) cache.unmarkActive(file);
   }
@@ -251,9 +281,13 @@ async function httpAttempt(url, dest, { onProgress, onAbort, headers, signal, ma
   const total = Number(res.headers.get('content-length') || 0) + start;
   if (maxBytes > 0 && total > maxBytes) { await cancel(); throw tooBig(); }
   const free = await freeBytes(path.dirname(dest));
-  if (free !== null && total && free < total + 300 * 1048576) {
+  const remaining = Math.max(0, total - start);
+  if (free !== null && remaining && free < remaining + 300 * 1048576) {
     await cancel();
-    throw new Error(`low disk: need ${formatBytes(total)}, have ${formatBytes(free)}`);
+    throw Object.assign(
+      new Error(`low disk: need ${formatBytes(remaining)}, have ${formatBytes(free)}`),
+      { code: 'NOT_ENOUGH_DISK' },
+    );
   }
   if (!res.body) throw new Error('download response has no body');
 
@@ -282,17 +316,22 @@ async function httpAttempt(url, dest, { onProgress, onAbort, headers, signal, ma
 // Streamed media download with stall guard, resume and retries. The private
 // host escape hatch exists only for offline loopback tests; callers must never
 // derive it from provider or chat input.
-export async function httpToFile(url, dest, { onProgress, onAbort, headers = {}, allowPrivateHosts = false } = {}) {
+export async function httpToFile(url, dest, { onProgress, onAbort, signal: parentSignal = null, headers = {}, allowPrivateHosts = false } = {}) {
   ensureDir(path.dirname(dest));
   cache.markActive(dest);                 // a partial file must survive the sweeper
   emit(EVENTS.DOWNLOAD_START, { dest });
   const maxBytes = Math.round(config.maxDownloadMB * config.downloadCapFactor * 1048576);
+  const abortedErr = () => Object.assign(new Error(parentSignal?.reason?.message || 'download aborted'), { code: 'ABORTED' });
+  if (parentSignal?.aborted) { cache.unmarkActive(dest); throw abortedErr(); }
 
   try {
     let lastErr;
     for (let attempt = 0; attempt <= config.downloadRetries; attempt++) {
       // a FRESH controller per attempt: a stalled attempt must not poison the retry
       const controller = new AbortController();
+      const onParentAbort = () => controller.abort(parentSignal?.reason);
+      if (parentSignal?.aborted) onParentAbort();
+      else parentSignal?.addEventListener('abort', onParentAbort, { once: true });
       let lastData = Date.now();
       const guard = setInterval(() => {
         if (onAbort?.() || Date.now() - lastData > config.downloadStallMs) controller.abort();
@@ -304,15 +343,16 @@ export async function httpToFile(url, dest, { onProgress, onAbort, headers = {},
           onProgress: (got, total) => { lastData = Date.now(); onProgress?.(got, total); },
           onAbort, headers, signal: controller.signal, maxBytes, allowPrivateHosts,
         });
+        if (parentSignal?.aborted || onAbort?.()) throw abortedErr();
         metrics.bump('download.bytes', {}, out.bytes);
         emit(EVENTS.DOWNLOAD_DONE, { dest, bytes: out.bytes });
         return out;
       } catch (e) {
         lastErr = e;
-        const cancelled = e.code === 'ABORTED' || Boolean(onAbort?.());
-        if (cancelled || ['TOO_BIG', 'ENOSPC', 'EDQUOT', 'EROFS', 'EACCES', 'EPERM'].includes(e.code)) {
+        const cancelled = e.code === 'ABORTED' || Boolean(onAbort?.()) || Boolean(parentSignal?.aborted);
+        if (cancelled || ['TOO_BIG', 'UNSAFE_SOURCE', 'NOT_ENOUGH_DISK', 'ENOSPC', 'EDQUOT', 'EROFS', 'EACCES', 'EPERM'].includes(e.code)) {
           try { fs.rmSync(dest, { force: true }); } catch { /* ignore */ }
-          if (cancelled && e.code !== 'ABORTED') throw Object.assign(new Error('download aborted'), { code: 'ABORTED' });
+          if (cancelled && e.code !== 'ABORTED') throw abortedErr();
           throw e;
         }
         const stalled = e.name === 'AbortError' || /aborted|stalled/i.test(e.message || '');
@@ -323,13 +363,22 @@ export async function httpToFile(url, dest, { onProgress, onAbort, headers = {},
             fs.rmSync(dest, { force: true });     // restart clean: host has no resume
           } catch { /* ignore */ }
           const fallbackController = new AbortController();
-          if (onAbort?.()) fallbackController.abort();
+          const onFallbackParent = () => fallbackController.abort(parentSignal?.reason);
+          if (onAbort?.() || parentSignal?.aborted) onFallbackParent();
+          else parentSignal?.addEventListener('abort', onFallbackParent, { once: true });
           const cancelGuard = setInterval(() => { if (onAbort?.()) fallbackController.abort(); }, 250);
           cancelGuard.unref?.();
           let viaHost;
           try {
             viaHost = await downloadFallback(url, dest, { headers, onProgress, maxBytes, signal: fallbackController.signal });
-          } finally { clearInterval(cancelGuard); }
+          } finally {
+            clearInterval(cancelGuard);
+            parentSignal?.removeEventListener('abort', onFallbackParent);
+          }
+          if (parentSignal?.aborted || onAbort?.()) {
+            try { fs.rmSync(dest, { force: true }); } catch { /* ignore */ }
+            throw abortedErr();
+          }
           if (viaHost && viaHost.bytes > 0) {
             metrics.bump('download.bytes', {}, viaHost.bytes);
             emit(EVENTS.DOWNLOAD_DONE, { dest, bytes: viaHost.bytes });
@@ -341,6 +390,7 @@ export async function httpToFile(url, dest, { onProgress, onAbort, headers = {},
         await sleep(1500 * (attempt + 1));
       } finally {
         clearInterval(guard);
+        parentSignal?.removeEventListener('abort', onParentAbort);
       }
     }
     throw lastErr;
