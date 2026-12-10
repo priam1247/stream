@@ -1,3 +1,5 @@
+const selections = require('../../lib/selections');
+
 /**
  * Command menu
  *
@@ -16,23 +18,6 @@ function buildGroups(prefix = '.', { isOwner = false } = {}) {
   const p = prefix || '.';
   const groups = [
     {
-      key: 'media',
-      title: 'MEDIA',
-      rows: [
-        [`${p}movie <title> [year]`, 'movie'],
-        [`${p}series <title> s01e01`, 'series'],
-        [`${p}dramabox <bookId> [episode]`, 'DramaBox stream link'],
-        [`${p}song <name|url>`, 'MP3'],
-        [`${p}mfind <name|link>`, 'music search'],
-        [`${p}embed <link>`, 'resolve an embed link'],
-        [`${p}mdiag`, 'test media sources'],
-        [`${p}video <name|url>`, 'MP4'],
-        [`${p}tiktok`, 'social'],
-        [`${p}instagram ${p}fb`, 'social'],
-        [`${p}sticker ${p}viewonce`, 'reply tools'],
-      ],
-    },
-    {
       key: 'papers',
       title: 'PAPERS',
       rows: [
@@ -40,6 +25,23 @@ function buildGroups(prefix = '.', { isOwner = false } = {}) {
         [`${p}paper browse [code]`, 'browse'],
         [`${p}countpapers`, 'vault count'],
         ...(isOwner ? [[`${p}refreshpapers`, 'sync vault']] : []),
+      ],
+    },
+    {
+      key: 'media',
+      title: 'MEDIA',
+      rows: [
+        [`${p}movie <title> [year]`, 'movie'],
+        [`${p}series <title> s01e01`, 'series'],
+        [`${p}kk <title> [e1-3]`, 'dramas, movies, anime (KissKh)'],
+        [`${p}dramabox <title|bookId> [episode]`, 'DramaBox episode video'],
+        [`${p}song <name|url>`, 'MP3'],
+        [`${p}mfind <name|link>`, 'music search'],
+        [`${p}embed <link>`, 'resolve an embed link'],
+        [`${p}video <name|url>`, 'MP4'],
+        [`${p}tiktok`, 'social'],
+        [`${p}instagram ${p}fb`, 'social'],
+        [`${p}sticker ${p}viewonce`, 'reply tools'],
       ],
     },
     {
@@ -58,9 +60,12 @@ function buildGroups(prefix = '.', { isOwner = false } = {}) {
       key: 'admin',
       title: 'ADMIN',
       rows: [
-        [`${p}allow ${p}disallow ${p}listusers`, 'whitelist'],
+        [`${p}pair <number>`, 'link a number (stays until removed)'],
+        [`${p}remove <number>`, 'disconnect a linked number'],
+        [`${p}allow ${p}disallow ${p}listusers`, 'allowed users'],
         [`${p}on ${p}off`, 'enable/disable the service globally'],
-        [`${p}restart ${p}status`, 'server'],
+        [`${p}restart ${p}status ${p}heal`, 'server'],
+        [`${p}sessionid [number]`, 'export a recovery file'],
       ],
     });
   }
@@ -78,7 +83,8 @@ function buildGroups(prefix = '.', { isOwner = false } = {}) {
 }
 
 const SECTION_ALIASES = {
-  movie: 'media', movies: 'media', song: 'media', video: 'media',
+  media: 'media', movie: 'media', movies: 'media', song: 'media', video: 'media',
+  general: 'general',
   paper: 'papers', papers: 'papers',
   engine: 'engine', sources: 'engine', status: 'engine',
   admin: 'admin', all: null, help: null,
@@ -106,7 +112,7 @@ module.exports = {
       const prefix = config.prefix || '.';
 
       const wanted = String(args[0] || '').toLowerCase();
-      const section = wanted in SECTION_ALIASES ? SECTION_ALIASES[wanted] : null;
+      const section = Object.hasOwn(SECTION_ALIASES, wanted) ? SECTION_ALIASES[wanted] : null;
       if (section === 'admin' && !isOwner) {
         return extra.reply(config.messages?.ownerOnly || '❌ This section is restricted.');
       }
@@ -116,7 +122,7 @@ module.exports = {
 
       await sock.sendMessage(extra.from, {
         text: buildCard(groups.length ? groups : allGroups, null, { prefix }),
-      }, { quoted: msg });
+      }, selections.quoteOpts(msg));
     } catch (err) {
       console.error('[menu] error:', err.message);
       await extra.reply(safeErrorMessage(err, { isOwner: Boolean(extra?.isOwner) }));

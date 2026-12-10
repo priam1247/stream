@@ -80,7 +80,8 @@ function applyConfig() {
   setIfEmpty('REGION', m.region || 'US');
   setIfEmpty('DRY_RUN', m.dryRun ? '1' : '');
   setIfEmpty('BOT_NAME', config.botName);
-  setIfEmpty('MOVIE_QUIET', '1');                  // engine must not print warnings itself
+  setIfEmpty('MOVIE_QUIET', '1');                  // legacy engine flag
+  setIfEmpty('QUIET', '1');                        // engine logger's actual quiet switch
   setIfEmpty('IMDB_INDEX_FILE', m.imdbIndexFile ? abs(m.imdbIndexFile) : undefined);
   setIfEmpty('QUALITY_FALLBACK', m.qualityFallback === false ? '0' : '1');
 }
@@ -111,18 +112,22 @@ function load() {
 }
 
 /** true when the engine loaded at least once (used by .menu / diagnostics) */
-const isLoaded = () => Boolean(loaded);
 
 module.exports = {
   load,
-  isLoaded,
+  
   ROOT,
   ENGINE,
 
-  // ── metadata (multi-source: TMDB · Cinemeta · IMDb · TVMaze · OMDb · Trakt · Jikan · AniList)
+  // ── metadata (multi-source: TMDB · Cinemeta · IMDb · TVMaze · OMDb · Trakt · Jikan · AniList · MovieBox)
   async search(title, { type = 'movie', year = null, limit = 8 } = {}) {
-    const { metadata } = await load();
-    return metadata.search(title, { type, year, limit });
+    const { metadata, searchMovieBoxCatalog } = await load();
+    const hits = await metadata.search(title, { type, year, limit });
+    if (hits.length) return hits;
+    if (typeof searchMovieBoxCatalog === 'function') {
+      return searchMovieBoxCatalog(title, { type, year, limit }).catch(() => []);
+    }
+    return [];
   },
   async searchMovie(title, year) {
     return module.exports.search(title, { type: 'movie', year });
@@ -130,9 +135,9 @@ module.exports = {
   async searchTv(title, year) {
     return module.exports.search(title, { type: 'series', year });
   },
-  async details(item) {
+  async details(item, opts = {}) {
     const { metadata } = await load();
-    return metadata.details(item);
+    return metadata.details(item, opts);
   },
   async lookup(title, opts = {}) {
     const { metadata } = await load();

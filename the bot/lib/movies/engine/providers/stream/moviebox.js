@@ -18,12 +18,17 @@
 import { Provider, register } from '../../core/registry.js';
 import { log } from '../../core/log.js';
 import { nextUserAgent } from '../../core/http.js';
+import { createRequire } from 'node:module';
+import { readBounded } from '../../utils/httpBody.js';
+const require = createRequire(import.meta.url);
+const { publicFetch } = require('../../../../publicFetch');
 
 const mlog = log.child('moviebox');
 
-const BFF = process.env.MOVIEBOX_BFF || 'https://h5-api.aoneroom.com/wefeed-h5api-bff';
+const DEFAULT_BFF = 'https://h5-api.aoneroom.com/wefeed-h5api-bff';
+const bffBase = () => (process.env.MOVIEBOX_BFF || DEFAULT_BFF).replace(/\/+$/, '');
 const HOME_HOST = 'moviebox.ph';
-const TIMEOUT = Number(process.env.MOVIEBOX_TIMEOUT_MS || 12000);
+const timeoutMs = () => Number(process.env.MOVIEBOX_TIMEOUT_MS || 12000);
 const DOMAIN_TTL = 5 * 60_000;
 const TOKEN_TTL = 50 * 60_000;           // the guest JWT lives ~1h; refresh early
 
@@ -39,9 +44,11 @@ const BASE_HEADERS = () => ({
 
 let token = null;
 let tokenAt = 0;
+let tokenBase = '';
 let tokenInflight = null;
 let domain = null;
 let domainAt = 0;
+let domainBase = '';
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -65,8 +72,8 @@ function toMB(size) {
 
 // ── guest token ────────────────────────────────────────────────────────────
 async function fetchToken() {
-  const res = await fetch(`${BFF}/home?host=${HOME_HOST}`, {
-    headers: BASE_HEADERS(), signal: AbortSignal.timeout(TIMEOUT), redirect: 'follow',
+  const res = await publicFetch(`${bffBase()}/home?host=${HOME_HOST}`, {
+    headers: BASE_HEADERS(), signal: AbortSignal.timeout(timeoutMs()), redirect: 'follow',
   });
   if (!res.ok) throw new Error(`guest token HTTP ${res.status}`);
 
@@ -89,13 +96,15 @@ async function fetchToken() {
 }
 
 async function guestToken(force = false) {
-  if (!force && token && Date.now() - tokenAt < TOKEN_TTL) return token;
+  const base = bffBase();
+  if (!force && token && tokenBase === base && Date.now() - tokenAt < TOKEN_TTL) return token;
   if (tokenInflight) return tokenInflight;
 
   tokenInflight = (async () => {
     const t = await fetchToken();
     token = t;
     tokenAt = Date.now();
+    tokenBase = base;
     mlog.debug('guest token acquired');
     return t;
   })();
@@ -105,6 +114,7 @@ async function guestToken(force = false) {
 
 // ── BFF request with token refresh + one retry on a rate limit ────────────
 async function bff(path, { method = 'GET', body = null, retries = 1 } = {}) {
+  const base = bffBase();
   let lastErr;
 
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -114,11 +124,11 @@ async function bff(path, { method = 'GET', body = null, retries = 1 } = {}) {
 
     let res;
     try {
-      res = await fetch(`${BFF}${path}`, {
+      res = await publicFetch(`${base}${path}`, {
         method,
         headers,
         body: body ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(TIMEOUT),
+        signal: AbortSignal.timeout(timeoutMs()),
         redirect: 'follow',
       });
     } catch (e) {
@@ -132,7 +142,7 @@ async function bff(path, { method = 'GET', body = null, retries = 1 } = {}) {
     if (fresh) {
       try {
         const nt = JSON.parse(fresh)?.token;
-        if (nt && nt !== token) { token = nt; tokenAt = Date.now(); }
+        if (nt && nt !== token) { token = nt; tokenAt = Date.now(); tokenBase = base; }
       } catch { /* ignore */ }
     }
 
@@ -150,7 +160,7 @@ async function bff(path, { method = 'GET', body = null, retries = 1 } = {}) {
       throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
     }
 
-    const json = await res.json().catch(() => null);
+    const json = await readBounded(res, 4 * 1024 * 1024, 'MovieBox response').then((b) => JSON.parse(b.toString('utf8'))).catch(() => null);
     return json;
   }
   throw lastErr || new Error('bff failed');
@@ -158,12 +168,14 @@ async function bff(path, { method = 'GET', body = null, retries = 1 } = {}) {
 
 /** Player origin (rotates between CDNs; cached for 5 minutes). */
 async function playerDomain(force = false) {
-  if (!force && domain && Date.now() - domainAt < DOMAIN_TTL) return domain;
+  const base = bffBase();
+  if (!force && domain && domainBase === base && Date.now() - domainAt < DOMAIN_TTL) return domain;
   const j = await bff('/media-player/get-domain');
   const d = typeof j?.data === 'string' ? j.data : null;
   if (!d) throw new Error('no player domain');
   domain = d.replace(/\/+$/, '');
   domainAt = Date.now();
+  domainBase = base;
   return domain;
 }
 
@@ -178,35 +190,66 @@ const norm = (s) => String(s || '')
 // Re-uploads with tags in the name are where trailers and 2-minute fakes live.
 const JUNK_RX = /\[[^\]]*\]|\b(trailer|teaser|full movie|hdcam|cam ?rip|reaction|review|clip)\b/i;
 
-/** Seconds a stream must run to be the real thing (null → no check). */
-function minStreamSeconds(media, isSeries) {
-  const rt = Number(isSeries ? (media.episodeRuntime || media.runtime) : media.runtime) || 0;
-  if (isSeries) return rt ? rt * 60 * 0.5 : 5 * 60;
-  return Math.max(40 * 60, rt * 60 * 0.6);
+function parseRuntimeMinutes(val) {
+  if (typeof val === 'number') return Number.isFinite(val) && val > 0 ? val : 0;
+  const m = /(\d+(?:\.\d+)?)/.exec(String(val || ''));
+  return m ? Number(m[1]) || 0 : 0;
 }
 
-/** Best search hit for a title (+ optional year). */
-function pickMatch(items, { title, year, type = null }) {
+/** Seconds a stream must run to be the real thing (null → no check). */
+function minStreamSeconds(media, isSeries) {
+  const raw = parseRuntimeMinutes(isSeries ? (media?.episodeRuntime || media?.runtime) : media?.runtime);
+  if (isSeries) {
+    // Ignore whole-miniseries total runtimes (> 120 min) when checking one episode.
+    const epRt = raw > 0 && raw <= 120 ? raw : 0;
+    return epRt ? epRt * 60 * 0.5 : 5 * 60;
+  }
+  return Math.max(40 * 60, raw * 60 * 0.6);
+}
+
+/** Detect MovieBox season-split subject titles ("Show Season 2", "Show S2", "Show 2nd Season"). */
+function seasonSuffixOf(got, want) {
+  if (!want || !got.startsWith(`${want} `)) return null;
+  const tail = got.slice(want.length).trim();
+  const m = /^(?:season\s*0*(\d{1,2})|s0*(\d{1,2})|0*(\d{1,2})(?:st|nd|rd|th)\s+season)$/i.exec(tail);
+  if (!m) return null;
+  return Number(m[1] || m[2] || m[3]) || null;
+}
+
+/** Ranked search hits for a title (+ optional year/type/season). */
+function pickMatches(items, { title, year, type = null, season = null }) {
   const want = norm(title);
+  if (!want) return [];
   const wantedTokens = want.split(' ').filter(Boolean);
   const wantedSet = new Set(wantedTokens);
-  let best = null;
-  let bestScore = -Infinity;
+  const wantSeason = season != null ? Number(season) : null;
+  const scored = [];
 
-  for (const it of items) {
+  for (const it of items || []) {
     const sub = it?.subject || it;
     const name = sub?.title || it?.title || '';
     if (!name) continue;
 
-    // subjectType: 1 = movie, 2 = series, anything else (6 = music …) is not a title
-    const st = Number(sub?.subjectType);
-    if (st !== 1 && st !== 2) continue;
-    const kind = st === 2 ? 'series' : 'movie';
+    // subjectType: 1 = movie, 2 = series; tolerate synthetic fixtures without subjectType
+    let kind;
+    if (sub?.subjectType === undefined || sub?.subjectType === null) {
+      kind = type === 'series' ? 'series' : 'movie';
+    } else {
+      const st = Number(sub.subjectType);
+      if (st !== 1 && st !== 2) continue;
+      kind = st === 2 ? 'series' : 'movie';
+    }
+    if (type && kind !== type) continue;
+
     const got = norm(name);
     const gotTokens = got.split(' ').filter(Boolean);
     const rel = String(sub?.releaseDate || it?.releaseDate || '').slice(0, 4);
     if (kind === 'movie' && year && rel && Math.abs(Number(rel) - Number(year)) > 1) continue;
-    if (got !== want) {
+
+    const suffixSeason = kind === 'series' ? seasonSuffixOf(got, want) : null;
+    if (suffixSeason !== null && wantSeason && suffixSeason !== wantSeason) continue;
+
+    if (got !== want && suffixSeason === null) {
       const gotSet = new Set(gotTokens);
       if (!wantedTokens.every(token => gotSet.has(token))) continue;
       const extraTokens = gotTokens.filter(token => !wantedSet.has(token)).length;
@@ -217,28 +260,51 @@ function pickMatch(items, { title, year, type = null }) {
     if (JUNK_RX.test(name)) s -= 35;
     const dur = Number(sub?.duration || it?.duration) || 0;
     if (kind === 'movie' && dur > 0 && dur < 40 * 60) s -= 60;
-    if (type) s += kind === type ? 15 : -25;
-    s += got === want ? 120 : 70;
+    if (type) s += 15;
+    if (got === want) s += 120;
+    else if (suffixSeason !== null && wantSeason && suffixSeason === wantSeason) {
+      s += wantSeason > 1 ? 125 : 118;
+    } else {
+      s += 70;
+    }
 
     if (year && rel) {
       const d = Math.abs(Number(rel) - Number(year));
-      s += d === 0 ? 25 : 10;
+      s += d === 0 ? 25 : d === 1 ? 15 : d <= 5 ? 5 : -10;
     }
     if (sub?.hasResource) s += 12;
 
-    if (s > bestScore) {
-      bestScore = s;
-      best = {
-        subjectId: String(sub?.subjectId || it?.subjectId || ''),
-        detailPath: sub?.detailPath || it?.detailPath || '',
-        title: name,
-        year: rel || null,
-        type: Number(sub?.subjectType) === 2 ? 'series' : 'movie',
-        hasResource: Boolean(sub?.hasResource),
-      };
+    if (s >= 20) {
+      scored.push({
+        score: s,
+        match: {
+          subjectId: String(sub?.subjectId || it?.subjectId || ''),
+          detailPath: sub?.detailPath || it?.detailPath || '',
+          title: name,
+          year: rel || null,
+          type: kind,
+          hasResource: Boolean(sub?.hasResource),
+          seasonSpecific: suffixSeason !== null && suffixSeason === wantSeason,
+        },
+      });
     }
   }
-  return bestScore >= 20 ? best : null;
+
+  scored.sort((a, b) => b.score - a.score);
+  const seen = new Set();
+  const out = [];
+  for (const { match } of scored) {
+    const key = `${match.subjectId}|${match.detailPath}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(match);
+  }
+  return out;
+}
+
+/** Best search hit for a title (+ optional year). */
+function pickMatch(items, opts) {
+  return pickMatches(items, opts)[0] || null;
 }
 
 /** /subject/play → { streams, hls, hasResource, referer } */
@@ -249,9 +315,9 @@ async function play({ subjectId, detailPath }, se, ep) {
   const url = `${host}/wefeed-h5api-bff/subject/play?subjectId=${encodeURIComponent(subjectId)}` +
     `&se=${se}&ep=${ep}&detailPath=${encodeURIComponent(detailPath)}`;
 
-  const res = await fetch(url, {
+  const res = await publicFetch(url, {
     headers: { ...BASE_HEADERS(), accept: 'application/json', referer, 'x-source': '' },
-    signal: AbortSignal.timeout(TIMEOUT),
+    signal: AbortSignal.timeout(timeoutMs()),
     redirect: 'follow',
   });
   if (!res.ok) {
@@ -259,7 +325,7 @@ async function play({ subjectId, detailPath }, se, ep) {
     if (res.status === 404 || res.status === 403) domain = null;
     throw Object.assign(new Error(`play HTTP ${res.status}`), { status: res.status });
   }
-  const j = await res.json().catch(() => null);
+  const j = await readBounded(res, 4 * 1024 * 1024, 'MovieBox response').then((b) => JSON.parse(b.toString('utf8'))).catch(() => null);
   const data = j?.data || {};
   return {
     referer,
@@ -274,18 +340,72 @@ async function play({ subjectId, detailPath }, se, ep) {
 // episode was resolved, and a range of episodes must not re-search per file.
 const HIT_TTL = 10 * 60 * 1000;
 const hits = new Map();
+const searchCache = new Map();
 
 function hitKey(media, season, episode, isSeries) {
   return [
-    String(media.title || '').toLowerCase().trim(),
+    bffBase(),
+    String(media.subjectId || media.title || '').toLowerCase().trim(),
     media.year || '', isSeries ? 'series' : 'movie', season, episode,
   ].join('|');
 }
 
+async function searchSubjects(keyword) {
+  const kw = String(keyword || '').trim();
+  if (!kw) return [];
+  const sk = `${bffBase()}|${kw.toLowerCase()}`;
+  const cached = searchCache.get(sk);
+  if (cached && cached.until > Date.now()) return cached.items;
+  searchCache.delete(sk);
+
+  const found = await bff('/subject/search', {
+    method: 'POST',
+    body: { keyword: kw, page: 1, perPage: 20 },
+  });
+  const inner = found?.data || {};
+  const candidateItems = inner.items || inner.list || [];
+  const items = Array.isArray(candidateItems) ? candidateItems : [];
+  if (searchCache.size >= 60) searchCache.delete(searchCache.keys().next().value);
+  // Negative caching prevents repeated misses for the same title from
+  // re-scraping the provider on each episode request.
+  searchCache.set(sk, { items, until: Date.now() + (items.length ? HIT_TTL : 60_000) });
+  return items;
+}
+
+async function tryPlayCandidate(match, isSeries, season, episode) {
+  // Movies use se=0/ep=0 (some answer on 1/1); season-split series subjects
+  // often index their episodes under se=1, and some miniseries use se=0.
+  const attempts = isSeries
+    ? [
+        [season, episode],
+        ...(match.seasonSpecific && season > 1 ? [[1, episode]] : []),
+        ...(season === 1 ? [[0, episode]] : []),
+      ]
+    : [[0, 0], [1, 1]];
+
+  for (const [se, ep] of attempts) {
+    try {
+      let r = await play(match, se, ep);
+      if (!r.hasResource || (!r.streams.length && !r.hls.length)) {
+        if (!domain) continue;
+        domain = null;
+        r = await play(match, se, ep);
+      }
+      if (r.hasResource && (r.streams.length || r.hls.length)) {
+        return { match, payload: r, se, ep, isSeries, season, episode };
+      }
+    } catch (e) {
+      mlog.debug(`${match.title} se=${se} ep=${ep} · ${e.message}`);
+      if (e.status === 403 || e.status === 404) domain = null;
+    }
+  }
+  return null;
+}
+
 /**
  * Title → the BFF's own match → the play payload.
- * Shared by search() and the subtitle helper so a season pack does not search
- * the same show once per episode more than necessary.
+ * Shared by search() and the subtitle helper so an episode batch does not
+ * re-search the same show on every episode.
  */
 async function locate(media, opts = {}) {
   const isSeries = media.type === 'series';
@@ -297,44 +417,113 @@ async function locate(media, opts = {}) {
   if (cached && cached.until > Date.now()) return cached.hit;
   hits.delete(key);
 
-  const found = await bff('/subject/search', {
-    method: 'POST',
-    body: { keyword: String(media.title || '').trim(), page: 1, perPage: 20 },
-  });
-  const inner = found?.data || {};
-  const items = inner.items || inner.list || [];
-  if (!items.length) return null;
+  const cacheHit = (hit) => {
+    if (hits.size > 60) hits.delete(hits.keys().next().value);
+    hits.set(key, { hit, until: Date.now() + HIT_TTL });
+    return hit;
+  };
 
-  const match = pickMatch(items, { title: media.title, year: media.year, type: media.type });
-  if (!match || !match.detailPath || !match.subjectId) {
-    mlog.debug(`${media.title}: no match in ${items.length} result(s)`);
-    return null;
+  // Direct fast-path when the item already came from MovieBox catalog search.
+  if (media.subjectId && media.detailPath) {
+    const direct = await tryPlayCandidate({
+      subjectId: String(media.subjectId),
+      detailPath: String(media.detailPath),
+      title: media.title || '',
+      year: media.year || null,
+      type: isSeries ? 'series' : 'movie',
+      hasResource: true,
+      seasonSpecific: false,
+    }, isSeries, season, episode);
+    if (direct) return cacheHit(direct);
   }
 
-  // movies are addressed se=0/ep=0, but a few titles only answer on 1/1
-  const attempts = isSeries ? [[season, episode]] : [[0, 0], [1, 1]];
-  for (const [se, ep] of attempts) {
-    try {
-      let r = await play(match, se, ep);
-      if (!r.hasResource || (!r.streams.length && !r.hls.length)) {
-        // a rotated player origin answers 403/404 once; refresh and retry
-        if (!domain) continue;
-        domain = null;
-        r = await play(match, se, ep);
-      }
-      if (r.hasResource && (r.streams.length || r.hls.length)) {
-        const hit = { match, payload: r, se, ep, isSeries, season, episode };
-        if (hits.size > 40) hits.delete(hits.keys().next().value);
-        hits.set(key, { hit, until: Date.now() + HIT_TTL });
-        return hit;
-      }
-    } catch (e) {
-      mlog.debug(`${match.title} se=${se} ep=${ep} · ${e.message}`);
-      if (e.status === 403 || e.status === 404) domain = null;
+  const queries = [];
+  const pushQuery = (q) => {
+    const clean = String(q || '').trim();
+    if (clean && !queries.some((x) => norm(x) === norm(clean))) queries.push(clean);
+  };
+  pushQuery(media.title);
+  for (const alt of (media.altTitles || []).slice(0, 2)) pushQuery(alt);
+
+  for (const keyword of queries) {
+    const items = await searchSubjects(keyword);
+    if (!items.length) continue;
+
+    const matches = pickMatches(items, {
+      title: keyword, year: media.year, type: media.type, season: isSeries ? season : null,
+    }).filter((m) => m.detailPath && m.subjectId);
+
+    if (!matches.length) {
+      mlog.debug(`${keyword}: no ${media.type || 'title'} match in ${items.length} result(s)`);
+      continue;
+    }
+
+    for (const match of matches.slice(0, 3)) {
+      const hit = await tryPlayCandidate(match, isSeries, season, episode);
+      if (hit) return cacheHit(hit);
     }
   }
-  mlog.debug(`${match.title}: no playable resource`);
+
+  mlog.debug(`${media.title}: no playable resource`);
   return null;
+}
+
+/**
+ * Search MovieBox's catalog directly (used when metadata catalogs have no match).
+ */
+export async function searchCatalog(title, { type = null, year = null, limit = 8 } = {}) {
+  const items = await searchSubjects(title);
+  if (!items.length) return [];
+  const wantType = type === 'series' ? 'series' : type === 'movie' ? 'movie' : null;
+  const out = [];
+  const seen = new Set();
+
+  for (const it of items) {
+    const sub = it?.subject || it;
+    const name = String(sub?.title || it?.title || '').trim();
+    const subjectId = String(sub?.subjectId || it?.subjectId || '').trim();
+    const detailPath = String(sub?.detailPath || it?.detailPath || '').trim();
+    if (!name || !subjectId || !detailPath) continue;
+
+    const st = Number(sub?.subjectType);
+    if (st !== 1 && st !== 2) continue;
+    const kind = st === 2 ? 'series' : 'movie';
+    if (wantType && kind !== wantType) continue;
+
+    const rel = String(sub?.releaseDate || it?.releaseDate || '').slice(0, 4) || null;
+    if (kind === 'movie' && year && rel && Math.abs(Number(rel) - Number(year)) > 1) continue;
+    if (seen.has(subjectId)) continue;
+    seen.add(subjectId);
+
+    const dur = Number(sub?.duration || it?.duration) || 0;
+    out.push({
+      source: 'moviebox',
+      sources: ['moviebox'],
+      type: kind,
+      subjectId,
+      detailPath,
+      imdbId: /^tt\d+$/.test(String(sub?.imdbId || '')) ? String(sub.imdbId) : null,
+      title: name,
+      year: rel,
+      poster: sub?.cover?.url || sub?.image?.url || null,
+      rating: Number(sub?.imdbRatingValue) || null,
+      genres: typeof sub?.genre === 'string'
+        ? sub.genre.split(',').map((s) => s.trim()).filter(Boolean)
+        : (Array.isArray(sub?.genres) ? sub.genres : []),
+      overview: sub?.description || '',
+      runtime: dur > 0 ? Math.round(dur / 60) : 0,
+      hasResource: Boolean(sub?.hasResource),
+    });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+export function resetCache() {
+  token = null; tokenAt = 0; tokenBase = ''; tokenInflight = null;
+  domain = null; domainAt = 0; domainBase = '';
+  hits.clear();
+  searchCache.clear();
 }
 
 /**
@@ -429,9 +618,9 @@ export async function fetchSubtitle(target, opts = {}) {
   const path = await import('node:path');
   for (const pick of ranked.slice(0, 3)) {
     try {
-      const res = await fetch(pick.url, { signal: AbortSignal.timeout(TIMEOUT), redirect: 'follow' });
+      const res = await publicFetch(pick.url, { signal: AbortSignal.timeout(timeoutMs()), redirect: 'follow' });
       if (!res.ok) throw new Error(`subtitle HTTP ${res.status}`);
-      let buf = Buffer.from(await res.arrayBuffer());
+      let buf = await readBounded(res, 5 * 1024 * 1024, 'MovieBox subtitle');
       if (buf.length < 20) throw new Error('empty subtitle');
       if (!looksLikeSubtitle(buf)) throw new Error('not a subtitle file');
 
@@ -478,8 +667,8 @@ class MovieBox extends Provider {
         provider: this.id,
         kind: /\.m3u8(\?|$)/i.test(url) ? 'hls' : 'file',
         url,
-        title: `${label} ${height}p`,
-        quality: height || Number(opts.want) || 1080,
+        title: `${label} ${height ? `${height}p` : 'unknown quality'}`,
+        quality: height || 0,
         codec: st.codecName || 'x264',
         sourceTag: 'WEBRIP',
         audio: [], langs: [],
@@ -489,7 +678,7 @@ class MovieBox extends Provider {
         episode: isSeries ? episode : null,
         sizeMB: toMB(st.size),
         seeds: 999,
-        __name: `moviebox ${height || '?'}p`,
+        __name: `moviebox ${height ? `${height}p` : 'unknown quality'}`,
         headers,
       });
     }
@@ -498,12 +687,12 @@ class MovieBox extends Provider {
     for (const h of payload.hls) {
       const url = typeof h === 'string' ? h : h?.url;
       if (!url || !/^https?:/i.test(url)) continue;
-      const height = Number(h?.resolutions) || Number(opts.want) || 1080;
+      const height = Number(h?.resolutions) || 0;
       out.push({
         provider: this.id,
         kind: 'hls',
         url,
-        title: `${label} ${height}p (hls)`,
+        title: `${label} ${height ? `${height}p` : 'unknown quality'} (hls)`,
         quality: height,
         codec: 'x264',
         sourceTag: 'WEBRIP',
@@ -514,7 +703,7 @@ class MovieBox extends Provider {
         episode: isSeries ? episode : null,
         sizeMB: 0,
         seeds: 999,
-        __name: `moviebox ${height}p hls`,
+        __name: `moviebox ${height ? `${height}p` : 'unknown quality'} hls`,
         headers,
       });
     }
@@ -529,4 +718,4 @@ class MovieBox extends Provider {
 const instance = new MovieBox();
 register(instance);
 export default instance;
-export { MovieBox, pickMatch, toMB, locate, minStreamSeconds };
+export { MovieBox, pickMatch, pickMatches, toMB, locate, minStreamSeconds };

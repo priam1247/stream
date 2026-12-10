@@ -9,6 +9,7 @@ import dns from 'node:dns';
 import config from '../config.js';
 import Jar from './jar.js';
 import { log } from './log.js';
+import { readBounded } from '../utils/httpBody.js';
 
 const hlog = log.child('http');
 
@@ -115,10 +116,13 @@ async function run(url, { timeout, retries, json, headers, cookies, ...rest }) {
         if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status, ms });
 
         if (json === 'raw' || json === false) {
+          const body = await readBounded(res, 8 * 1024 * 1024, 'provider response');
+          const bounded = new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+          Object.defineProperty(bounded, 'url', { value: res.url });
           hlog.debug(`${host} OK ${res.status} ${ms}ms`);
-          return res;
+          return bounded;
         }
-        const text = await res.text();
+        const text = (await readBounded(res, 8 * 1024 * 1024, 'provider response')).toString('utf8');
         if (/just a moment|cf-challenge|attention required/i.test(text.slice(0, 600))) {
           throw Object.assign(new Error('Cloudflare challenge'), { code: 'CF_WALL', ms });
         }
@@ -178,32 +182,12 @@ export const decodeEntities = (s) => String(s || '')
     if (ENTITIES[k]) return ENTITIES[k];
     if (k[0] === '#') {
       const code = k[1] === 'x' ? parseInt(k.slice(2), 16) : parseInt(k.slice(1), 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : m;
+      if (!Number.isSafeInteger(code) || code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return String.fromCharCode(0xfffd);
+      return String.fromCodePoint(code);
     }
     return m;
   });
 
-export function anchors(html, baseUrl = '') {
-  const out = [];
-  const re = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
-  let m;
-  while ((m = re.exec(html))) {
-    const attrs = m[1];
-    const hrefM = /href\s*=\s*["']?([^"'\s>]+)/i.exec(attrs);
-    if (!hrefM) continue;
-    const href = decodeEntities(hrefM[1]);
-    const text = decodeEntities(m[2].replace(/<[^>]*>/g, '')).replace(/\s+/g, ' ').trim();
-    let abs = href;
-    if (baseUrl) { try { abs = new URL(href, baseUrl).toString(); } catch { continue; } }
-    out.push({ href: abs, raw: href, text });
-  }
-  return out;
-}
 
-export function pageTitle(html) {
-  const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
-  return m ? decodeEntities(m[1].replace(/<[^>]*>/g, '')).trim() : '';
-}
 
-export function hasText(html, re) { return re.test(html || ''); }
 export const sleepMs = sleep;

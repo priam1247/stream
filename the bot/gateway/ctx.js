@@ -15,7 +15,7 @@ const REACTIONS = {
   movie: '🎬', series: '📺', song: '🎵', video: '🎬',
   sticker: '🎨', viewonce: '👁️', info: '🔎', providers: '🔎',
   moviestatus: '📊', status: '📊', restart: '🔄', on: '⚙️', off: '⚙️',
-  allow: '🔐', disallow: '🔐', listusers: '👥',
+  allow: '🔐', disallow: '🔐', listusers: '👥', pair: '🔗', remove: '🗑️',
 };
 
 async function reactToCommand(sock, msg, from, name) {
@@ -44,11 +44,12 @@ const isStrictOwner = (ids, sessionDir = null) => {
   });
 };
 
-const buildExtra = (sock, msg, { from, sender, senderIds, commandName = '' }) => ({
+const buildExtra = (sock, msg, { from, sender, senderIds, commandName = '', signal } = {}) => ({
   from,
   sender,
   senderIds,
   commandName,
+  signal,
   sessionId: accountSockets.sessionKey(sock),
   isOwner: isOwner(senderIds, sock.__sessionDir),
   reply: (text) => sock.sendMessage(from, { text }, selections.quoteOpts(msg)),

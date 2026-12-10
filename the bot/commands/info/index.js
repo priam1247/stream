@@ -1,4 +1,7 @@
+const selections = require('../../lib/selections');
+
 const engine = require('../../lib/movies/adapter');
+const { sendStagedImage } = require('../../lib/downloads/stage');
 
 const TYPE_WORDS = new Set(['movie', 'movies', 'film', 'series', 'tv', 'show', 'anime']);
 
@@ -17,7 +20,7 @@ function render(item) {
     `${item.type === 'series' ? '📺' : '🎬'} *${item.title}*${item.year ? ` (${item.year})` : ''}`,
   ];
   if (item.rating) lines.push(`⭐ ${item.rating}`);
-  if (item.runtime) lines.push(`⏱ ${item.runtime} min`);
+  if (item.runtime) lines.push(`⏱ ${/^\d+$/.test(String(item.runtime).trim()) ? `${item.runtime} min` : item.runtime}`);
   if (item.seasons) lines.push(`📚 ${item.seasons} season(s)${item.episodes ? ` · ${item.episodes} ep` : ''}`);
   else if (item.episodes) lines.push(`📚 ${item.episodes} ep`);
   if (item.genres?.length) lines.push(`🏷 ${item.genres.slice(0, 4).join(', ')}`);
@@ -43,7 +46,7 @@ module.exports = {
       const text = render(hits[0]);
       const poster = hits[0].poster;
       if (poster) {
-        return sock.sendMessage(extra.from, { image: { url: poster }, caption: text }, { quoted: msg })
+        return sendStagedImage(sock, extra.from, poster, { caption: text }, selections.quoteOpts(msg))
           .catch(() => extra.reply(text));
       }
       return extra.reply(text);
@@ -52,4 +55,5 @@ module.exports = {
       return extra.reply('❌ Lookup failed.');
     }
   },
+  _render: render,
 };

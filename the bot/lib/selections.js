@@ -13,6 +13,7 @@ const {
   getContentType,
 } = require('@whiskeysockets/baileys');
 const { jidVariants } = require('./jid');
+const sendStagedImage = (...args) => require('./downloads/stage').sendStagedImage(...args); // lazy: avoids a require cycle
 const { sessionKey, PRIMARY_SESSION } = require('./accountSockets');
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
@@ -75,6 +76,9 @@ const messageKey = (scope, id) => `${scope || PRIMARY_SESSION}\0${String(id)}`;
 function removeEntry(entry) {
   if (!entry || entry.consumed) return;
   entry.consumed = true;
+  // Lets a download worker that owns this choice know it is gone (picked,
+  // replaced, cancelled or expired), so the worker can exit and free memory.
+  if (typeof entry.onRemove === 'function') { try { entry.onRemove(entry); } catch { /* best effort */ } }
   for (const k of entry.keys || []) {
     if (pending.get(k) === entry) pending.delete(k);
   }
@@ -134,6 +138,7 @@ function offer({
   scope = PRIMARY_SESSION,
   sessionDir = null,
   commandName = '',
+  onRemove = null,
 }) {
   if (!Array.isArray(items) || !items.length || typeof run !== 'function') {
     throw new Error('offer() needs items and a run callback');
@@ -172,6 +177,7 @@ function offer({
     promptMessageId: promptMessageId ? String(promptMessageId) : null,
     originMsg: canQuote(originMsg) ? originMsg : null,
     consumed: false,
+    onRemove: typeof onRemove === 'function' ? onRemove : null,
   };
 
   for (const k of keys) pending.set(k, entry);
@@ -179,8 +185,19 @@ function offer({
   if (entry.promptMessageId) {
     pendingByMsgId.set(messageKey(scope, entry.promptMessageId), entry);
   }
+  if (offerHook) { try { offerHook(entry); } catch { /* the local choice still works */ } }
 
   return offerId;
+}
+
+// Download workers mirror their choices into the main process (lib/workers).
+let offerHook = null;
+function setOfferHook(fn) { offerHook = typeof fn === 'function' ? fn : null; }
+/** Forget a choice by its offer ID (worker side, when the main process consumed it). */
+function dropOffer(offerId) {
+  const entry = pendingByOfferId.get(String(offerId || ''));
+  if (entry) removeEntry(entry);
+  return Boolean(entry);
 }
 
 /**
@@ -341,9 +358,11 @@ async function sendPollOrText(sock, msg, extra, spec) {
   // ── 2. Fallback: Numbered text card ──────────────────────────────────────
   if (!usedSelector) {
     if (fallbackImage) {
-      sent = await sock.sendMessage(
+      sent = await sendStagedImage(
+        sock,
         chatId,
-        { image: { url: fallbackImage }, caption: fallbackText },
+        fallbackImage,
+        { caption: fallbackText },
         quoteOpts(msg),
       ).catch(() => sock.sendMessage(chatId, { text: fallbackText }, quoteOpts(msg)));
     } else {
@@ -399,7 +418,7 @@ async function sendTextPrompt(sock, msg, extra, {
 
   const qOpts = quoteOpts(msg);
   const sent = image
-    ? await sock.sendMessage(chatId, { image: { url: image }, caption: text }, qOpts)
+    ? await sendStagedImage(sock, chatId, image, { caption: text }, qOpts)
       .catch(() => sock.sendMessage(chatId, { text }, qOpts))
     : await sock.sendMessage(chatId, { text }, qOpts);
 
@@ -479,17 +498,20 @@ function match(chatId, sender, text, opts = {}) {
 
   if (raw && entry.scopedIds && entry.scopedIds.includes(raw)) {
     const index = entry.scopedIds.indexOf(raw);
+    entry.picked = true;
     removeEntry(entry);
     return { entry, item: entry.items[index], index };
   }
   if (raw && entry.ids && entry.ids.includes(raw)) {
     const index = entry.ids.indexOf(raw);
+    entry.picked = true;
     removeEntry(entry);
     return { entry, item: entry.items[index], index };
   }
 
   const n = parseChoice(raw);
   if (n === null || n > entry.items.length) return null;
+  entry.picked = true;
   removeEntry(entry);
   return { entry, item: entry.items[n - 1], index: n - 1 };
 }
@@ -531,7 +553,8 @@ const size = () => {
 
 module.exports = {
   offer,
-  sendSelector: sendPollOrText,
+  setOfferHook,
+  dropOffer,
   sendPollOrText,
   sendTextPrompt,
   extractInteractiveSelection,

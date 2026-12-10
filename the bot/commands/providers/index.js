@@ -3,7 +3,6 @@ const telemetry = require('../../lib/telemetry');
 
 const RELIABILITY_ORDER = [
   'moviebox',
-  'vidlink',
   'vidsrc',
   'vaplayer',
   'yts',

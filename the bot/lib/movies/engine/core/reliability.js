@@ -2,12 +2,11 @@
 //
 // Ordered from fastest & most reliable to last-resort fallback:
 //   #1 moviebox — direct BFF CDN HTTP MP4 + subtitles, fast even on multi-GB files
-//   #2–#6       — direct/HLS stream CDNs ordered by uptime & throughput
-//   #7–#14      — torrent indexers ordered by encode quality, seed health & API speed
+//   #2–#3       — direct/HLS stream CDNs
+//   #4–#11      — torrent indexers
 
 export const PROVIDER_RELIABILITY_ORDER = [
   'moviebox',
-  'vidlink',
   'vidsrc',
   'vaplayer',
   'yts',
@@ -26,7 +25,6 @@ const RANK_INDEX = new Map(
 
 const BONUS_BY_ID = {
   moviebox: 36,
-  vidlink: 24,
   vidsrc: 16,
   vaplayer: 12,
   yts: 22,

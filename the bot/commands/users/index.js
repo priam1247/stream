@@ -1,6 +1,8 @@
-const { readWL, writeWL, cleanNumber, findUserIndex } = require('../../gateway/users/access');
+const { readAllowed, writeAllowed, cleanNumber, findUserIndex, isParentSession } = require('../../gateway/users/access');
 const { canonicalIdentity } = require('../../lib/jid');
 const accountSockets = require('../../lib/accountSockets');
+const { jidVariants } = require('../../lib/jid');
+const { ownIds } = require('../../gateway/guards');
 
 async function react(sock, msg, emoji) {
   try { await sock.sendMessage(msg.key.remoteJid, { react: { text: emoji, key: msg.key } }); }
@@ -19,6 +21,10 @@ function resolveTarget(args, msg, sessionDir) {
   return number ? { number, alt, jid } : null;
 }
 
+// Owner/admin: manage everyone. A linked number (non-owner): only its own users,
+// i.e. entries whose Parent is this socket's session.
+const isMine = (entry, sock) => isParentSession(entry, sock);
+
 module.exports = [
   {
     name: 'allow',
@@ -28,13 +34,25 @@ module.exports = [
     usage: '.allow <number>',
     ownerOnly: true,
     adminOk: true,
+    linkedOk: true,
     async execute(sock, msg, args, extra) {
       const target = resolveTarget(args, msg, sock.__sessionDir);
       if (!target) return extra.reply('Usage: .allow <number>');
       const { number, alt, jid } = target;
-      const wl = readWL();
-      if (findUserIndex(wl.users, jid, sock.__sessionDir) !== -1) {
+      const wl = readAllowed();
+      if (!extra.isOwner) {
+        const theirs = jidVariants(jid, sock.__sessionDir);
+        if ([...jidVariants(ownIds(sock), sock.__sessionDir)].some((id) => theirs.has(id))) {
+          await react(sock, msg, '⚠️');
+          return extra.reply('⚠️ That is your own number.');
+        }
+      }
+      const existingIdx = findUserIndex(wl.users, jid, sock.__sessionDir);
+      if (existingIdx !== -1) {
         await react(sock, msg, '⚠️');
+        if (!extra.isOwner && !isMine(wl.users[existingIdx], sock)) {
+          return extra.reply(`⚠️ +${number} is already allowed by another number.`);
+        }
         return extra.reply(`⚠️ Already allowed: +${number}`);
       }
       wl.users.push({
@@ -45,9 +63,7 @@ module.exports = [
         enabled: true,
         addedAt: Date.now(),
       });
-      writeWL(wl);
-      try { require('../../lib/jobDelivery').resumePending(); } catch { /* non-fatal */ }
-      try { require('../../gateway/dashboard/sync').triggerImmediateSync(); } catch { /* ignore */ }
+      writeAllowed(wl);
       await react(sock, msg, '✅');
       return extra.reply(`✅ Allowed +${number}`);
     },
@@ -60,19 +76,21 @@ module.exports = [
     usage: '.disallow <number>',
     ownerOnly: true,
     adminOk: true,
+    linkedOk: true,
     async execute(sock, msg, args, extra) {
       const target = resolveTarget(args, msg, sock.__sessionDir);
       if (!target) return extra.reply('Usage: .disallow <number>');
       const { number, jid } = target;
-      const wl  = readWL();
+      const wl  = readAllowed();
       const idx = findUserIndex(wl.users, jid, sock.__sessionDir);
-      if (idx === -1) {
+      // A linked number can only remove people it allowed; to it, anyone else
+      // looks the same as "not found".
+      if (idx === -1 || (!extra.isOwner && !isMine(wl.users[idx], sock))) {
         await react(sock, msg, '⚠️');
         return extra.reply(`⚠️ Not found: +${number}`);
       }
       wl.users.splice(idx, 1);
-      writeWL(wl);
-      try { require('../../gateway/dashboard/sync').triggerImmediateSync(); } catch { /* ignore */ }
+      writeAllowed(wl);
       await react(sock, msg, '✅');
       return extra.reply(`🗑️ Removed +${number}`);
     },
@@ -84,11 +102,14 @@ module.exports = [
     description: 'List allowed users',
     usage: '.listusers',
     ownerOnly: true,
+    adminOk: true,
+    linkedOk: true,
     async execute(sock, msg, args, extra) {
-      const wl = readWL();
-      if (!wl.users.length) return extra.reply('📋 Allowed (0)');
-      const lines = wl.users.map((u, i) => `${i + 1}. +${u.number}${u.enabled === false ? ' _(paused)_' : ''}`);
-      return extra.reply([`📋 *Allowed (${wl.users.length})*`, ...lines].join('\n'));
+      const wl = readAllowed();
+      const users = extra.isOwner ? wl.users : wl.users.filter((u) => isMine(u, sock));
+      if (!users.length) return extra.reply('📋 Allowed (0)');
+      const lines = users.map((u, i) => `${i + 1}. +${u.number}${u.enabled === false ? ' _(paused)_' : ''}`);
+      return extra.reply([`📋 *Allowed (${users.length})*`, ...lines].join('\n'));
     },
   },
 ];

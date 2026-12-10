@@ -29,6 +29,9 @@ import { metrics } from '../core/metrics.js';
 import { ffmpegPath, downloadFallback, hlsDownload } from '../host.js';
 import { downloadHlsNative, parseVariants, chooseVariant } from './hls.js';
 import { readPlaylist } from '../utils/httpBody.js';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const { publicFetch } = require('../../../publicFetch');
 
 export const sanitize = (name, q, s, e) => {
   const base = sanitizeName(name);
@@ -42,7 +45,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 async function resolveFfmpegInputs(url, headers, maxHeight) {
   if (!maxHeight) return { video: url };
   try {
-    const res = await fetch(url, {
+    const res = await publicFetch(url, {
       headers: { 'user-agent': config.userAgent, accept: '*/*', ...headers },
       signal: AbortSignal.timeout(12000),
       redirect: 'follow',
@@ -77,14 +80,17 @@ async function resolveFfmpegInputs(url, headers, maxHeight) {
 //   1. `N_m3u8DL-RE` (16 parallel segment threads + `ffmpeg` MP4 mux, honours `maxHeight`)
 //   2. `ffmpeg` HLS remux (honours `maxHeight` on muxed master playlists)
 //   3. `downloadHlsNative` (pure Node.js segment concatenation + AES-128 decryption)
-export async function hlsToFile(url, dest, onProgress, { headers = {}, maxHeight, onAbort } = {}) {
+export async function hlsToFile(url, dest, onProgress, { headers = {}, maxHeight, onAbort, allowPrivateHosts = false } = {}) {
   ensureDir(path.dirname(dest));
   cache.markActive(dest);
+  const activePaths = new Set([dest]);
   emit(EVENTS.DOWNLOAD_START, { dest });
 
   // hard cap so a runaway playlist can never eat the host's disk
   const maxBytes = Math.round(config.maxDownloadMB * config.downloadCapFactor * 1048576);
-  const hlsMode = String(process.env.MOVIE_HLS_ENGINE || 'auto').toLowerCase();
+  // HLS subprocess tools follow arbitrary playlist URIs. Use the guarded native
+  // downloader until every subprocess URI can be independently constrained.
+  const hlsMode = 'native';
 
   try {
     // ── Tier 1: N_m3u8DL-RE parallel segment downloader + ffmpeg MP4 muxer ──
@@ -109,7 +115,8 @@ export async function hlsToFile(url, dest, onProgress, { headers = {}, maxHeight
     if (ffmpeg) {
       const inputs = await resolveFfmpegInputs(url, headers, maxHeight);
       const headerLines = Object.entries({ 'User-Agent': config.userAgent, ...headers })
-        .map(([k, v]) => `${k}: ${v}`)
+        .filter(([k, v]) => /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(String(k)) && !/[\r\n]/.test(String(v)))
+        .map(([k, v]) => `${k}: ${String(v)}`)
         .join('\r\n');
       const inputArgs = (input) => [
         '-headers', `${headerLines}\r\n`,
@@ -182,7 +189,7 @@ export async function hlsToFile(url, dest, onProgress, { headers = {}, maxHeight
             onProgress(bytes, estTotal);
           }
         : undefined;
-      got = await downloadHlsNative(url, dest, { headers, onProgress: wrappedProgress, onAbort, maxHeight, maxBytes });
+      got = await downloadHlsNative(url, dest, { headers, onProgress: wrappedProgress, onAbort, maxHeight, maxBytes, allowPrivateHosts });
     } catch (e) {
       // never leave a half-written stream behind for the next retry to resume
       for (const f of [dest, dest.replace(/\.(mp4|mkv|ts|m4v)$/i, '') + '.ts']) {
@@ -190,28 +197,30 @@ export async function hlsToFile(url, dest, onProgress, { headers = {}, maxHeight
       }
       throw e;
     }
+    if (got.file !== dest) { cache.markActive(got.file); activePaths.add(got.file); }
     metrics.bump('download.bytes', {}, got.bytes);
     emit(EVENTS.DOWNLOAD_DONE, { dest: got.file, bytes: got.bytes });
     return { bytes: got.bytes, file: got.file, native: true, engine: 'native' };
   } finally {
-    cache.unmarkActive(dest);
+    for (const file of activePaths) cache.unmarkActive(file);
   }
 }
 
 // One HTTP attempt. Resumes from whatever is already on disk.
-async function httpAttempt(url, dest, { onProgress, onAbort, headers, signal, maxBytes }) {
+async function httpAttempt(url, dest, { onProgress, onAbort, headers, signal, maxBytes, allowPrivateHosts }) {
   let start = 0;
   try { if (fs.existsSync(dest)) start = fs.statSync(dest).size; } catch { /* ignore */ }
   const tooBig = () => Object.assign(new Error('download is larger than the size cap'), { code: 'TOO_BIG' });
   if (maxBytes > 0 && start > maxBytes) throw tooBig();
 
-  const res = await fetch(url, {
+  const res = await publicFetch(url, {
     headers: {
       'user-agent': config.userAgent,
       ...headers,
       ...(start ? { range: `bytes=${start}-` } : {})
     },
     signal,
+    allowPrivateHosts,
     redirect: 'follow'
   });
   const cancel = async () => { try { await res.body?.cancel(); } catch { /* already closed */ } };
@@ -223,7 +232,7 @@ async function httpAttempt(url, dest, { onProgress, onAbort, headers, signal, ma
     // A stale partial is not a completed file. Discard it and make one clean
     // request instead of sending corrupt data or retrying the same bad range.
     fs.rmSync(dest, { force: true });
-    return httpAttempt(url, dest, { onProgress, onAbort, headers, signal, maxBytes });
+    return httpAttempt(url, dest, { onProgress, onAbort, headers, signal, maxBytes, allowPrivateHosts });
   }
   if (!res.ok && res.status !== 206) { await cancel(); throw new Error(`HTTP ${res.status}`); }
 
@@ -235,7 +244,7 @@ async function httpAttempt(url, dest, { onProgress, onAbort, headers, signal, ma
     if (Number(offset) !== start) {
       await cancel();
       fs.rmSync(dest, { force: true });
-      return httpAttempt(url, dest, { onProgress, onAbort, headers, signal, maxBytes });
+      return httpAttempt(url, dest, { onProgress, onAbort, headers, signal, maxBytes, allowPrivateHosts });
     }
   }
 
@@ -270,8 +279,10 @@ async function httpAttempt(url, dest, { onProgress, onAbort, headers, signal, ma
   return { bytes: got, complete: true };
 }
 
-// streamed HTTPS download with stall guard, resume and retries
-export async function httpToFile(url, dest, { onProgress, onAbort, headers = {} } = {}) {
+// Streamed media download with stall guard, resume and retries. The private
+// host escape hatch exists only for offline loopback tests; callers must never
+// derive it from provider or chat input.
+export async function httpToFile(url, dest, { onProgress, onAbort, headers = {}, allowPrivateHosts = false } = {}) {
   ensureDir(path.dirname(dest));
   cache.markActive(dest);                 // a partial file must survive the sweeper
   emit(EVENTS.DOWNLOAD_START, { dest });
@@ -291,7 +302,7 @@ export async function httpToFile(url, dest, { onProgress, onAbort, headers = {} 
       try {
         const out = await httpAttempt(url, dest, {
           onProgress: (got, total) => { lastData = Date.now(); onProgress?.(got, total); },
-          onAbort, headers, signal: controller.signal, maxBytes,
+          onAbort, headers, signal: controller.signal, maxBytes, allowPrivateHosts,
         });
         metrics.bump('download.bytes', {}, out.bytes);
         emit(EVENTS.DOWNLOAD_DONE, { dest, bytes: out.bytes });

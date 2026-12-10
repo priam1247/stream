@@ -3,16 +3,10 @@
 /**
  * XJX-style YouTube media delivery.
  *
- * The resolver order intentionally mirrors XJX's working .song/.video flow:
- *
- *   audio: KnightBot -> ApisSupreme -> Apix -> Hector Worker (URL) ->
- *          Hector Worker (search text)
- *   video: KnightBot -> Keithsite
- *
- * Resolvers return remote URLs and Baileys sends those URLs directly. This
- * keeps .song/.video independent of the bot host's yt-dlp, ffmpeg, and YouTube
- * download access. Third-party credentials are read only from environment
- * configuration; no credentials from XJX's source are copied here.
+ * Gronka is the only download source. It returns a remote URL; the finished
+ * file is downloaded to ./temp (lib/downloads/stage.js), sent to WhatsApp from
+ * disk, and deleted once the send is complete — the same lifecycle as .movie
+ * and .kk. No yt-dlp or ffmpeg is needed on the bot host.
  */
 
 const ytSearch = require('yt-search');
@@ -20,8 +14,9 @@ const config = require('../../config');
 const log = require('../logger')('xjx-media');
 const { safeUrl } = require('../publicMediaDownload');
 const defaultGronka = require('./gronka');
+const { withStagedMedia } = require('./stage');
 
-const AUDIO_LIMIT_MINUTES = Number(config.song?.maxMinutes) || 180;
+const AUDIO_LIMIT_MINUTES = Number(config.song?.maxMinutes) || 0;
 const VIDEO_LIMIT_MINUTES = Number(config.video?.maxMinutes) || 0;
 const VIDEO_QUALITIES = [144, 240, 360, 480, 720, 1080];
 
@@ -61,7 +56,7 @@ function safeCode(error) {
   if (status === 401 || status === 403) return 'AUTH_REQUIRED';
   if (Number.isInteger(status) && status >= 100 && status <= 599) return `HTTP_${status}`;
   const code = String(error?.code || '');
-  if (/^(?:ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNABORTED|ECONNRESET|ECONNREFUSED|NO_MEDIA|BAD_MEDIA_URL|SEARCH_FAILED|NOT_FOUND|NOT_YOUTUBE|TOO_LONG|SEND_FAILED)$/.test(code)) return code;
+  if (/^(?:ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNABORTED|ECONNRESET|ECONNREFUSED|NO_MEDIA|BAD_MEDIA_URL|SEARCH_FAILED|NOT_FOUND|NOT_YOUTUBE|TOO_LONG|SEND_FAILED|TOO_BIG|NOT_ENOUGH_DISK|DOWNLOAD_FAILED|MEDIA_UNAVAILABLE|MEDIA_RATE_LIMIT)$/.test(code)) return code;
   return 'FAILED';
 }
 
@@ -129,9 +124,10 @@ function formatDurationSeconds(value) {
 
 function createXjxMedia({
   search: searchClient = ytSearch,
-  settings = config.xjxMedia || {},
   logger = log,
   gronka = defaultGronka,
+  // download-to-disk → send → delete (same lifecycle as .movie / .kk); injectable for tests
+  stage = withStagedMedia,
 } = {}) {
   function hitFrom(value, provider, fields = {}) {
     const download = safeMediaUrl(value);
@@ -157,7 +153,8 @@ function createXjxMedia({
       throw fail('NOT_CONFIGURED', 'GRONKA_API_KEY is not set', { userMessage: 'Downloads are not set up yet. The owner needs to set GRONKA_API_KEY.' });
     }
     const result = await gronka.download(url, { mode: kind === 'audio' ? 'audio' : 'auto' });
-    const file = result.files.find((item) => item.kind === kind || item.type === kind) || result.files[0];
+    const file = result.files.find((item) => item.kind === kind || item.type === kind);
+    if (!file?.url) throw fail('NO_MEDIA', `Gronka returned no ${kind} file`);
     const hit = hitFrom(file.url, 'Gronka', { title: defaultGronka.titleFromFilename(file.filename || result.filename) });
     return { ...hit, attempts: [] };
   }
@@ -271,23 +268,24 @@ function createXjxMedia({
       title: source.title || hit.title,
       author: source.author,
     }, fallbackInput);
-    const fileName = `${safeTitle(metadata.display, 'song')}.mp3`;
     const caption = `🎵 *${metadata.display}*`;
     const urls = [...new Set([hit.download, hit.fallback].filter(Boolean))];
 
-    // Keep .song to one WhatsApp media message: a tagged-by-name MP3 document.
-    let selectedUrl = '';
-    let lastError = null;
-    for (const mediaUrl of urls) {
-      try {
-        await sock.sendMessage(chatId, {
-          document: { url: mediaUrl }, mimetype: 'audio/mpeg', fileName, caption,
-        }, { quoted: msg });
-        selectedUrl = mediaUrl;
-        break;
-      } catch (error) { lastError = error; }
-    }
-    if (!selectedUrl) throw lastError || fail('SEND_FAILED', 'audio document send failed');
+    // Download the finished file to disk, send it as ONE tagged-by-name document,
+    // then delete it (the file is removed even if the send fails).
+    let fileName = '';
+    await stage(urls, { kind: 'audio', label: metadata.display }, async (staged) => {
+      if (staged.kind !== 'audio' || !staged.mime || !staged.ext) {
+        throw fail('BAD_SOURCE', 'Gronka returned a non-audio file for an audio request');
+      }
+      fileName = `${safeTitle(metadata.display, 'song')}.${staged.ext}`;
+      await sock.sendMessage(chatId, {
+        document: { url: staged.file },
+        mimetype: staged.mime,
+        fileName,
+        caption,
+      }, { quoted: msg });
+    });
     try { require('../telemetry').recordDownloadSuccess('audio'); } catch { /* optional telemetry */ }
     return {
       sent: true, kind: 'audio', via: hit.provider,
@@ -301,45 +299,35 @@ function createXjxMedia({
     const source = await resolveCommandInput(input);
     const hit = await resolveVideoInput(source.url, { quality: 480 });
     const title = source.title || hit.title || 'Unknown Title';
-    const fileName = `${commandFileTitle(title, 'video')}.mp4`;
+    const fileBase = commandFileTitle(title, 'video');
     const urls = [...new Set([hit.download, hit.fallback].filter(Boolean))];
-    let sent = false;
-    let lastError = null;
 
-    for (const mediaUrl of urls) {
-      try {
-        await sock.sendMessage(chatId, {
-          video: { url: mediaUrl }, mimetype: 'video/mp4', fileName, caption: `_${title}_`,
-        }, { quoted: msg });
-        sent = true;
-        break;
-      } catch (error) { lastError = error; }
-    }
-    if (!sent) {
-      for (const mediaUrl of urls) {
+    // Download to disk once, try a playable video message, fall back to a
+    // document from the SAME local file, then delete it.
+    await stage(urls, { kind: 'video', label: title }, async (staged) => {
+      if (staged.kind !== 'video' || !staged.mime || !staged.ext) {
+        throw fail('BAD_SOURCE', 'Gronka returned a non-video file for a video request');
+      }
+      const fileName = `${fileBase}.${staged.ext}`;
+      let lastError = null;
+      if (staged.mime === 'video/mp4') {
         try {
           await sock.sendMessage(chatId, {
-            document: { url: mediaUrl }, mimetype: 'video/mp4', fileName, caption: `_${title}_`,
+            video: { url: staged.file }, mimetype: staged.mime, fileName, caption: `_${title}_`,
           }, { quoted: msg });
-          sent = true;
-          break;
+          return;
         } catch (error) { lastError = error; }
       }
-    }
-    if (!sent) throw lastError || fail('SEND_FAILED', 'video send failed');
+      try {
+        await sock.sendMessage(chatId, {
+          document: { url: staged.file }, mimetype: staged.mime, fileName, caption: `_${title}_`,
+        }, { quoted: msg });
+        return;
+      } catch (error) { lastError = error; }
+      throw lastError || fail('SEND_FAILED', 'video send failed');
+    });
     try { require('../telemetry').recordDownloadSuccess('video'); } catch { /* optional telemetry */ }
     return { sent: true, kind: 'video', via: hit.provider, title };
-  }
-
-  async function sendWithFallback(sock, chatId, msg, urls, buildMessage) {
-    let lastError = null;
-    for (const url of [...new Set(urls.filter(Boolean))]) {
-      try {
-        await sock.sendMessage(chatId, buildMessage(url), { quoted: msg });
-        return true;
-      } catch (error) { lastError = error; }
-    }
-    return lastError || false;
   }
 
   async function downloadAndSend(sock, msg, extra, {
@@ -370,38 +358,46 @@ function createXjxMedia({
       const urls = [hit.download, hit.fallback].filter(Boolean);
       const caption = mediaKind === 'audio'
         ? `🎵 *${titleForFile}*${authorForFile ? `\n👤 ${authorForFile}` : ''}`
-        : `_${titleForFile}_${`\n📺 ${hit.quality || `${height}p`}`}`;
-      let sent = false;
+        : `_${titleForFile}_${hit.quality ? `\n📺 ${hit.quality}` : ''}`;
       const sendErrors = [];
 
-      if (mediaKind === 'audio') {
-        const preferred = String(sendAs || config.song?.sendAs || 'document').toLowerCase() === 'audio' ? 'audio' : 'document';
-        const types = preferred === 'audio' ? ['audio', 'document'] : ['document', 'audio'];
-        for (const type of types) {
-          const result = await sendWithFallback(sock, chatId, msg, urls, (mediaUrl) => type === 'audio'
-            ? { audio: { url: mediaUrl }, mimetype: 'audio/mpeg', fileName: `${fileBase}.mp3`, ptt: false }
-            : { document: { url: mediaUrl }, mimetype: 'audio/mpeg', fileName: `${fileBase}.mp3`, caption });
-          if (result === true) { sent = true; break; }
-          if (result) sendErrors.push(type);
+      // Download to disk, send from the local file, delete it afterwards.
+      await stage(urls, { kind: mediaKind, label: fileBase }, async (staged) => {
+        const attempt = async (type, body) => {
+          try { await sock.sendMessage(chatId, body, { quoted: msg }); return true; }
+          catch { sendErrors.push(type); return false; }
+        };
+        const file = { url: staged.file };
+        let sent = false;
+        if (mediaKind === 'audio') {
+          const preferred = String(sendAs || config.song?.sendAs || 'document').toLowerCase() === 'audio' ? 'audio' : 'document';
+          if (staged.kind !== 'audio' || !staged.mime || !staged.ext) {
+            throw fail('BAD_SOURCE', 'The source returned a non-audio file for an audio request');
+          }
+          const mimetype = staged.mime;
+          const fileName = `${fileBase}.${staged.ext}`;
+          const bodies = {
+            audio: { audio: file, mimetype, fileName, ptt: false },
+            document: { document: file, mimetype, fileName, caption },
+          };
+          for (const type of preferred === 'audio' ? ['audio', 'document'] : ['document', 'audio']) {
+            if (await attempt(type, bodies[type])) { sent = true; break; }
+          }
+        } else {
+          if (staged.kind !== 'video' || !staged.mime || !staged.ext) {
+            throw fail('BAD_SOURCE', 'The source returned a non-video file for a video request');
+          }
+          const fileName = `${fileBase}.${staged.ext}`;
+          sent = staged.mime === 'video/mp4'
+            ? await attempt('video', { video: file, mimetype: staged.mime, fileName, caption })
+            : false;
+          if (!sent) sent = await attempt('document', { document: file, mimetype: staged.mime, fileName, caption });
         }
-      } else {
-        const videoResult = await sendWithFallback(sock, chatId, msg, urls, (mediaUrl) => ({
-          video: { url: mediaUrl }, mimetype: 'video/mp4', fileName: `${fileBase}.mp4`, caption,
-        }));
-        if (videoResult === true) sent = true;
-        else {
-          sendErrors.push('video');
-          const documentResult = await sendWithFallback(sock, chatId, msg, urls, (mediaUrl) => ({
-            document: { url: mediaUrl }, mimetype: 'video/mp4', fileName: `${fileBase}.mp4`, caption,
-          }));
-          if (documentResult === true) sent = true;
-          else sendErrors.push('document');
-        }
-      }
-
-      if (!sent) throw fail('SEND_FAILED', 'WhatsApp could not send the resolved media URL', {
-        attempts: [...(hit.attempts || []), ...sendErrors.map((type) => ({ provider: `WhatsApp ${type}`, code: 'SEND_FAILED' }))],
+        if (!sent) throw fail('SEND_FAILED', 'WhatsApp could not send the downloaded media', {
+          attempts: [...(hit.attempts || []), ...sendErrors.map((type) => ({ provider: `WhatsApp ${type}`, code: 'SEND_FAILED' }))],
+        });
       });
+
       await react('✅');
       try { require('../telemetry').recordDownloadSuccess(mediaKind); } catch { /* optional telemetry */ }
       return { sent: true, kind: mediaKind, via: hit.provider, title: titleForFile };

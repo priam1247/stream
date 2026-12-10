@@ -1,23 +1,33 @@
 'use strict';
 
-// Manages one legacy session and additional independent, persistent sessions.
+// Manages the owner's session and the numbers the owner links with `.pair`.
+// A linked number is permanent: it reconnects forever and only goes away when
+// the owner sends `.remove <number>` (or WhatsApp itself logs the device out,
+// in which case the owner is told and can `.pair` it again).
 // Dependencies are injected so the complete lifecycle can be tested offline.
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { createReconnector } = require('./reconnect');
+const { createReconnector, createDisconnectCounters, resetDisconnectCounters, disconnectMessage, planDisconnect } = require('./reconnect');
+const { createMessageStore, createRetryCounterCache, createReplayDrain } = require('../../lib/messageStore');
 const { readJsonSafe, writeJsonAtomic } = require('../../lib/jsonStore');
 const sockets = require('../../lib/accountSockets');
+const authStore = require('../../lib/authStore');
 
 // Disconnects WhatsApp or the network cause routinely; the session stays linked.
 const TRANSIENT_CLOSE_CODES = new Set([408, 428, 500, 503, 504, 515]);
 const NUMBER_RE = /^\d{7,15}$/;
 const ATTEMPT_RE = /^[a-f0-9]{24}$/;
-const STORED_STATES = new Set(['pending', 'active', 'expired', 'logged_out']);
+const STORED_STATES = new Set(['pending', 'active', 'expired', 'logged_out', 'conflict_parked', 'bad_session_parked']);
+// Credentials that are missing or unreadable can never connect: stop and say so.
+const AUTH_FATAL = new Set(['AUTH_MISSING', 'AUTH_CORRUPT']);
+// Close kinds that are routine network/WhatsApp weather: quiet at debug level
+// unless they pile up (handled by the drop counter in the close handler).
+const QUIET_CLOSE_KINDS = new Set(['timeout', 'restart', 'closed', 'server', 'unavailable']);
 
 function credentialsOnDisk(dir) {
   try {
-    const creds = JSON.parse(fs.readFileSync(path.join(dir, 'creds.json'), 'utf8'));
+    const creds = authStore.readJson(dir, 'creds.json');
     return creds && typeof creds === 'object' ? creds : null;
   } catch { return null; }
 }
@@ -25,6 +35,16 @@ function credentialsOnDisk(dir) {
 function numberFromCreds(creds) {
   const n = String(creds?.me?.id || '').split(':')[0].split('@')[0];
   return NUMBER_RE.test(n) ? n : null;
+}
+
+function defaultRemoveCredentials(root, number) {
+  const base = path.join(root, number);
+  let attempts = [];
+  try { attempts = fs.readdirSync(base, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { /* nothing on disk */ }
+  for (const attempt of attempts) {
+    try { authStore.removeDir(path.join(base, attempt)); } catch { /* rows may not exist */ }
+  }
+  try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* best effort */ }
 }
 
 function createSessionManager(opts) {
@@ -35,46 +55,329 @@ function createSessionManager(opts) {
   const pairTimeoutMs = Math.max(1, Number(opts.pairTimeoutMs) || 40_000);
   const codeLifetimeMs = Math.max(1, Number(opts.codeLifetimeMs) || 60_000);
   const pendingLifetimeMs = Math.max(codeLifetimeMs, Number(opts.pendingLifetimeMs) || 120_000);
-  // Leave most of the 20-second process shutdown budget for encrypted backup.
-  const unlinkShutdownTimeoutMs = Math.max(1, Math.min(8000, Number(opts.unlinkShutdownTimeoutMs) || 2000));
+  // Keep removal waits short so the 20-second process shutdown budget is not used up.
+  const logoutTimeoutMs = Math.max(1, Math.min(8000, Number(opts.logoutTimeoutMs ?? opts.unlinkShutdownTimeoutMs) || 5000));
   const retirementShutdownTimeoutMs = Math.max(1, Math.min(8000, Number(opts.retirementShutdownTimeoutMs) || 2000));
   const log = opts.log || require('../../lib/logger')('sessions');
-  const allowed = (number) => {
-    try {
-      if (!opts.isAllowed?.(number)) return false;
-      if (!opts.enforceClaims) return true;
-      const expected = manifest.accounts[number]?.claim || '';
-      const current = String(opts.getClaim?.(number) || '');
-      return /^[a-f0-9]{64}$/.test(expected) && expected === current;
-    } catch { return false; }
-  };
-  const canPair = (number) => {
-    try { return opts.canPair ? Boolean(opts.canPair(number)) : allowed(number); } catch { return false; }
-  };
+  const removeCredentials = opts.removeCredentials || ((number) => defaultRemoveCredentials(linkedRoot, number));
   const notify = () => { try { opts.onStatusChange?.(); } catch { /* non-fatal */ } };
+  const emit = (event) => { try { opts.onEvent?.(event); } catch { /* the owner notice is best effort */ } };
+  const staleMs = Math.max(10, Number(opts.staleMs) || 30 * 60_000);
+  const staleCheckMs = Math.max(500, Math.min(5 * 60_000, Math.floor(staleMs / 2)));
+  const probeTimeoutMs = Math.max(100, Number(opts.probeTimeoutMs) || 15_000);
+  let staleTimer = null;
+  let maintainTimer = null;
+  // Do not interrupt healthy owner or linked sockets simply because they are
+  // old. A failed health probe or a close event still triggers recovery.
+  // An explicit nonzero recycleMs remains available to embedding callers.
+  const recycleMs = Math.max(0, Number(opts.recycleMs) || 0);
+  const maintainMs = Math.max(500, Number(opts.maintainMs) || 60_000);
+  // Per-code policy delays are the production behaviour. Callers that inject
+  // their own reconnect timing (offline tests with 5-10 ms budgets) cap the
+  // policy to that budget instead of waiting out a five-minute stand-down.
+  const policyDelayCapMs = (() => {
+    const explicit = Number(opts.reconnectPolicyMaxMs ?? opts.disconnectDelayCapMs);
+    if (Number.isFinite(explicit) && explicit > 0) return explicit;
+    if (Object.hasOwn(opts, 'reconnectBaseMs') || Object.hasOwn(opts, 'reconnectMaxMs')) {
+      const cap = Number(opts.reconnectMaxMs);
+      return Number.isFinite(cap) && cap > 0 ? cap : null;
+    }
+    return null;
+  })();
+  // Optional durable home for disconnect counters (SQLite kv in production),
+  // so a panel restart mid-storm does not reset a 408 loop to full speed.
+  const disconnectStore = opts.disconnectStateStore || null;
+  const loadDisconnectCounters = (id) => {
+    let stored = null;
+    try { stored = disconnectStore?.read?.(id) || null; } catch { /* counters are an optimisation; losing them is safe */ }
+    return createDisconnectCounters(stored);
+  };
+  const saveDisconnectCounters = (entry) => {
+    try { disconnectStore?.write?.(entry.id, { ...entry.disconnectCounters }); } catch { /* best effort */ }
+  };
+  const dropDisconnectCounters = (entry) => {
+    try { disconnectStore?.delete?.(entry.id); } catch { /* best effort */ }
+  };
   const validManifest = (data) => Boolean(
     data && data.version === 1 && data.accounts && typeof data.accounts === 'object' && !Array.isArray(data.accounts) &&
     Object.entries(data.accounts).every(([number, record]) =>
       NUMBER_RE.test(number) && record && ATTEMPT_RE.test(String(record.attempt || '')) && STORED_STATES.has(record.state)),
   );
-  const stored = readJsonSafe(manifestFile, { defaultValue: { version: 1, accounts: {} }, validate: validManifest });
+  const indexStore = opts.durableIndex && authStore.enabled()
+    ? require('./indexStore').createIndexStore(primaryDir, log)
+    : null;
+  const readIndex = { defaultValue: { version: 1, accounts: {} }, validate: validManifest };
+  const stored = indexStore ? indexStore.read(readIndex) : readJsonSafe(manifestFile, readIndex);
   // Refuse to replace a corrupt index: credentials may still be recoverable.
-  let manifestError = !stored.ok;
+  const manifestError = !stored.ok;
   const manifest = stored.ok ? stored.data : { version: 1, accounts: {} };
-  if (manifestError) log.error('Linked-account index is unreadable; preserved session files. Restore its backup before adding accounts.');
+  const indexUnavailableMessage = indexStore
+    ? 'Linked-account database index is unavailable; preserved session data. Restore a valid database backup before adding accounts.'
+    : 'Linked-account index is unavailable; preserved session files. Fix or restore accounts.json before adding accounts.';
+  if (manifestError) log.error(indexUnavailableMessage);
+
+  // Session recovery (June-X SESSION_ID-style, per account): on a fresh or
+  // wiped deploy the owner can hand the bot one recovery string per account
+  // via the environment. Install any account that is not already known
+  // locally; an existing login is never overwritten by an older string.
+  const recoveredAccounts = [];
+  if (!manifestError && opts.recoverySessions) {
+    let items = [];
+    try {
+      items = Array.isArray(opts.recoverySessions)
+        ? opts.recoverySessions
+        : authStore.parseRecoveryEnv(String(opts.recoverySessions || ''), opts.recoveryOwnerToken || '');
+    } catch { items = []; }
+    let manifestChanged = false;
+    for (const item of items) {
+      const key = String(item?.key || 'owner').trim().toLowerCase();
+      try {
+        if (key === 'owner' || key === 'primary') {
+          if (!authStore.hasFiles(primaryDir)) {
+            const restored = authStore.installRecoveryToken(primaryDir, item.token, { secret: opts.recoverySecret });
+            if (restored.installed) recoveredAccounts.push('owner');
+          }
+          continue;
+        }
+        const number = key.replace(/\D/g, '');
+        if (!NUMBER_RE.test(number) || manifest.accounts[number]) continue;
+        const attempt = authStore.recoveryAttemptFor(number);
+        const dir = path.join(linkedRoot, number, attempt);
+        if (!authStore.hasFiles(dir)) {
+          const restored = authStore.installRecoveryToken(dir, item.token, { secret: opts.recoverySecret });
+          if (!restored.installed) continue;
+        }
+        manifest.accounts[number] = { attempt, state: 'active' };
+        manifestChanged = true;
+        recoveredAccounts.push(number);
+      } catch (err) {
+        log.error(`A recovery string for ${key === 'owner' || key === 'primary' ? 'the owner' : `+${key}`} could not be used (${err?.code || 'invalid'}); it was ignored.`);
+      }
+    }
+    if (manifestChanged) {
+      try { if (indexStore) indexStore.write(manifest); else writeJsonAtomic(manifestFile, manifest); }
+      catch (err) { log.error(`Recovered linked accounts could not be saved to the account index: ${err?.message || err}`); }
+    }
+    if (recoveredAccounts.length) {
+      log.info?.(`Restored login(s) from recovery strings: ${recoveredAccounts.map((x) => (x === 'owner' ? 'owner' : `+${x}`)).join(', ')}.`);
+    }
+  }
+
+  // Why a connected linked number would not answer ('' = it answers).
+  function pauseReason(entry) {
+    if (!entry.number) return '';
+    if (!entry.connected) return 'disconnected';
+    if (entry.status !== 'active') return `session-${entry.status}`;
+    if (manifest.accounts[entry.number]?.attempt !== entry.attempt) return 'replaced-by-newer-link';
+    return '';
+  }
+
+  // Log when a connected number starts or stops being paused, and at most every
+  // 10 minutes while messages keep being dropped for the same reason.
+  function trackPause(entry, { dropped = false } = {}) {
+    if (!entry.number || entry.stopped) return;
+    const reason = entry.connected ? pauseReason(entry) : '';
+    const now = Date.now();
+    if (reason !== entry.pauseReason) {
+      const was = entry.pauseReason;
+      entry.pauseReason = reason;
+      entry.pauseNoticeAt = now;
+      entry.pauseSince = reason ? now : 0;
+      if (reason) log.warn(`Linked +${entry.number} is connected but NOT answering: ${reason}.`);
+      else if (was) log.info?.(`Linked +${entry.number} is answering again.`);
+    } else if (reason && dropped && now - entry.pauseNoticeAt >= 10 * 60_000) {
+      entry.pauseNoticeAt = now;
+      log.warn(`Linked +${entry.number} is still connected but NOT answering: ${reason}.`);
+    }
+  }
+
+  async function defaultProbe(sock) {
+    if (typeof sock.query !== 'function') return true;
+    await sock.query({ tag: 'iq', attrs: { to: 's.whatsapp.net', type: 'get', xmlns: 'w:p' }, content: [{ tag: 'ping', attrs: {} }] }, probeTimeoutMs);
+    return true;
+  }
+
+  function probeSocket(sock) {
+    let t;
+    return Promise.race([
+      Promise.resolve((opts.probe || defaultProbe)(sock)),
+      new Promise((_, reject) => { t = setTimeout(() => reject(new Error('probe timed out')), probeTimeoutMs + 1000); t.unref?.(); }),
+    ]).finally(() => clearTimeout(t));
+  }
+
+  async function forceReconnect(entry) {
+    entry.reconnects += 1;
+    entry.reconnector.reset();
+    await startEntry(entry);
+  }
+
+  // An account that should be connected: the owner (unless WhatsApp logged it
+  // out) and every linked number that finished linking.
+  const isLive = (entry) => !entry.stopped && (entry === primary ? !['logged_out', 'conflict_parked', 'bad_session_parked'].includes(entry.status) : entry.status === 'active');
+
+  // Periodic upkeep: (1) any account that is down with no reconnect pending is
+  // restarted (nothing may stay offline silently); (2) if explicitly enabled,
+  // refresh at most one idle connection older than recycleMs per run.
+  async function maintain() {
+    if (stopped) return;
+    const now = Date.now();
+    for (const entry of entries.values()) {
+      if (!entry.number || !entry.connected || entry.stopped) continue;
+      trackPause(entry);
+    }
+    for (const entry of entries.values()) {
+      if (!isLive(entry) || entry.connected || entry.starting || entry.reconnector.scheduled) continue;
+      if (now - (entry.lastCloseAt || 0) < 5000) continue;
+      log.warn(`${entry.number ? `Linked +${entry.number}` : 'Owner account'} was offline with no reconnect pending; reconnecting.`);
+      entry.reconnector.reset();
+      entry.reconnector.schedule(1000);
+    }
+    if (!recycleMs) return;
+    let busy = false; try { busy = Boolean(opts.isBusy?.()); } catch { /* treat as idle */ }
+    if (busy) return;
+    const due = [...entries.values()]
+      .filter((e) => !e.stopped && e.connected && e.sock && e.status === 'active' && !e.probing && now - e.openedAt >= recycleMs * e.jitter)
+      .sort((a, b) => a.openedAt - b.openedAt)[0];
+    if (!due || stopped) return;
+    log.info?.(`Refreshing the ${due.number ? `+${due.number}` : 'owner'} connection (up ${((now - due.openedAt) / 3_600_000).toFixed(1)} h).`);
+    await forceReconnect(due);
+  }
+
+  function waitWithAbort(promise, signal) {
+    if (!signal) return Promise.resolve(promise);
+    if (signal.aborted) return Promise.reject(signal.reason || new Error('operation aborted'));
+    return new Promise((resolve, reject) => {
+      const cleanup = () => signal.removeEventListener('abort', onAbort);
+      const onAbort = () => { cleanup(); reject(signal.reason || new Error('operation aborted')); };
+      signal.addEventListener('abort', onAbort, { once: true });
+      Promise.resolve(promise).then(
+        (value) => { cleanup(); resolve(value); },
+        (error) => { cleanup(); reject(error); },
+      );
+    });
+  }
+
+  // Owner's `.heal`: reconnect every account that is down or does not answer
+  // WhatsApp. `all` reconnects every account; `skip` leaves one session alone
+  // (the one that is sending the reply).
+  async function heal({ all = false, skip = '', signal } = {}) {
+    const results = [];
+    for (const entry of entries.values()) {
+      if (signal?.aborted) throw signal.reason || new Error('operation aborted');
+      const parked = ['conflict_parked', 'bad_session_parked'].includes(entry.status);
+      if (entry.stopped || (entry === primary ? entry.status === 'logged_out' : entry.status !== 'active' && !parked)) continue;
+      const number = entry.number || primaryNumber();
+      if (!number) continue;
+      const role = entry.number ? 'linked' : 'owner';
+      if (skip && entry.id === skip) { results.push({ number, role, result: 'skipped (this is the connection sending the reply; use .restart)' }); continue; }
+      try {
+        if (parked) {
+          resetDisconnectCounters(entry.disconnectCounters);
+          saveDisconnectCounters(entry);
+          entry.fatalReason = '';
+          if (entry.number) mark(entry, 'active'); else entry.status = 'active';
+        }
+        if (!entry.connected) { await waitWithAbort(forceReconnect(entry), signal); results.push({ number, role, result: parked ? 'manually unparked and reconnecting' : 'was offline, reconnecting' }); continue; }
+        if (all) { await waitWithAbort(forceReconnect(entry), signal); results.push({ number, role, result: 'reconnected' }); continue; }
+        try { await waitWithAbort(probeSocket(entry.sock), signal); entry.lastProbeOkAt = Date.now(); }
+        catch (probeError) {
+          if (signal?.aborted) throw probeError;
+          entry.connected = false;
+          sockets.setOffline(entry.id, entry.sock);
+          await waitWithAbort(forceReconnect(entry), signal);
+          results.push({ number, role, result: 'did not answer WhatsApp, reconnecting' });
+          continue;
+        }
+        const why = pauseReason(entry);
+        results.push({ number, role, result: why ? `connected but paused: ${why}` : 'ok' });
+      } catch (err) {
+        if (signal?.aborted) throw signal.reason || err;
+        results.push({ number, role, result: `could not fix: ${err?.message || err}` });
+      }
+    }
+    notify();
+    return results;
+  }
+
+  // A socket that is "open" but has heard nothing for a long time gets one real
+  // round trip to WhatsApp. An idle-but-healthy account passes and is left alone;
+  // a dead one is recycled instead of staying silent until someone restarts the bot.
+  async function checkStale() {
+    const now = Date.now();
+    for (const entry of entries.values()) {
+      const sock = entry.sock;
+      if (stopped || entry.stopped || !entry.connected || !sock || entry.probing) continue;
+      if (now - Math.max(entry.lastInboundAt, entry.lastProbeOkAt, entry.openedAt) < staleMs) continue;
+      entry.probing = true;
+      try {
+        await probeSocket(sock);
+        entry.lastProbeOkAt = Date.now();
+      } catch (err) {
+        if (stopped || entry.stopped || entry.sock !== sock) continue;
+        log.warn(`${entry.number ? `Linked +${entry.number}` : 'Primary account'} looked connected but did not answer WhatsApp (${err?.message || err}); reconnecting.`);
+        entry.connected = false;
+        sockets.setOffline(entry.id, sock);
+        entry.reconnects += 1;
+        entry.reconnector.schedule(1000);
+        // Socket end may reject asynchronously, not just throw synchronously.
+        // Do not wait here: a hung close must not block probing other accounts.
+        try {
+          Promise.resolve(sock.end?.(new Error('stale-connection'))).catch((closeError) =>
+            log.warn(`Stale socket could not close: ${closeError?.message || closeError}`));
+        } catch (closeError) { log.warn(`Stale socket could not close: ${closeError?.message || closeError}`); }
+        notify();
+      } finally { entry.probing = false; }
+    }
+  }
+
+  function health() {
+    const now = Date.now();
+    const out = [];
+    for (const entry of entries.values()) {
+      const number = entry.number || primaryNumber();
+      if (!number) continue;
+      out.push({
+        number, role: entry.number ? 'linked' : 'owner',
+        state: entry.connected ? (pauseReason(entry) ? 'paused' : 'answering') : entry.status === 'active' ? 'reconnecting' : entry.status,
+        reason: pauseReason(entry),
+        connectedFor: entry.connected && entry.openedAt ? now - entry.openedAt : 0,
+        lastInboundAgo: entry.lastInboundAt ? now - entry.lastInboundAt : null,
+        reconnects: entry.reconnects,
+        lastClose: entry.lastCloseCode ? { code: entry.lastCloseCode, kind: entry.lastCloseKind || null, ago: now - entry.lastCloseAt } : null,
+        disconnect: { ...entry.disconnectCounters },
+        cache: entry.messageStore?.stats() || null,
+        replay: entry.replayDrain?.stats() || null,
+      });
+    }
+    return out;
+  }
+
+  // Memory-pressure relief for the process watchdog: shed half of every
+  // account's message/retry caches. Losing a cached message only means one
+  // retry request may fail; an OOM kill loses every account at once.
+  function pruneCaches() {
+    let chats = 0;
+    let retries = 0;
+    for (const entry of entries.values()) {
+      try { chats += entry.messageStore?.prune(0.5) || 0; } catch { /* best effort */ }
+      try { retries += entry.retryCache?.prune(0.5) || 0; } catch { /* best effort */ }
+      if (entry.seen?.size > 1000) entry.seen.clear();
+    }
+    return { chats, retries };
+  }
 
   const entries = new Map();
   const flights = new Map();
-  const unlinks = new Map();
+  const removals = new Map();
   let stopped = false;
   let stopPromise = null;
   let started = false;
 
   function writeRecord(number, record) {
-    if (manifestError) throw Object.assign(new Error('Linked-account index is unavailable. Restore its backup first.'), { statusCode: 503 });
+    if (manifestError) throw Object.assign(new Error(indexUnavailableMessage), { statusCode: 503 });
     const previous = manifest.accounts[number];
     manifest.accounts[number] = record;
-    try { writeJsonAtomic(manifestFile, manifest); }
+    try { if (indexStore) indexStore.write(manifest); else writeJsonAtomic(manifestFile, manifest); }
     catch (err) {
       if (previous) manifest.accounts[number] = previous;
       else delete manifest.accounts[number];
@@ -82,24 +385,49 @@ function createSessionManager(opts) {
     }
   }
 
+  function dropRecord(number) {
+    if (manifestError) throw Object.assign(new Error(indexUnavailableMessage), { statusCode: 503 });
+    const previous = manifest.accounts[number];
+    delete manifest.accounts[number];
+    try { if (indexStore) indexStore.write(manifest); else writeJsonAtomic(manifestFile, manifest); }
+    catch (err) { if (previous) manifest.accounts[number] = previous; throw err; }
+  }
+
   function mark(entry, state) {
     entry.status = state;
     if (!entry.number || manifest.accounts[entry.number]?.attempt !== entry.attempt) return;
-    if (manifest.accounts[entry.number].state === state) return;
     const previous = manifest.accounts[entry.number];
+    if (previous.state === state) return;
     const linkedAt = previous.linkedAt || (state === 'active' && previous.state === 'pending' ? Date.now() : undefined);
-    try { writeRecord(entry.number, { ...previous, attempt: entry.attempt, state, ...(linkedAt ? { linkedAt } : {}) }); }
-    catch (err) { log.error(`Could not save linked-account state: ${err.message}`); }
+    try { writeRecord(entry.number, { attempt: entry.attempt, state, ...(linkedAt ? { linkedAt } : {}) }); }
+    catch (err) { log.error(`Could not save linked-account state: ${err.message}`); return; }
+    // Tell the owner about the moments that need attention, once per change.
+    if (state === 'active' && previous.state === 'pending') emit({ type: 'linked', number: entry.number });
+    else if (state === 'logged_out') emit({ type: 'logged_out', number: entry.number, reason: entry.fatalReason || '' });
   }
 
   function newEntry({ id, number = null, attempt = null, state = 'pending', pairNumber = '' }) {
     const entry = {
       id, number, attempt,
       dir: number ? path.join(linkedRoot, number, attempt) : primaryDir,
-      status: state, pairNumber, sock: null, auth: null, connected: false,
+      status: state, pairNumber, sock: null, auth: null, saveCreds: null, credentialSaveError: null, credentialWriteTail: Promise.resolve(), connected: false,
       stopped: false, starting: null, requestStarted: false, pairResult: null,
       waiters: [], expiryTimer: null, seen: new Map(), credentialWrites: new Set(), retryNoticeAt: 0,
+      openedAt: 0, lastInboundAt: 0, lastProbeOkAt: 0, probing: false, reconnects: 0, pauseReason: '', pauseNoticeAt: 0, pauseSince: 0,
+      lastCloseCode: 0, lastCloseAt: 0, lastCloseKind: '', fatalReason: '',
+      disconnectCounters: loadDisconnectCounters(id),
+      messageStore: opts.messageStoreFactory ? opts.messageStoreFactory(id) : createMessageStore(opts.messageStore || {}),
+      retryCache: createRetryCounterCache(opts.retryCache || {}),
+      replayDrain: createReplayDrain(opts.replayDrain || {}),
+      jitter: 0.9 + Math.random() * 0.2,
     };
+    if (entry.disconnectCounters.conflictParked) {
+      entry.status = 'conflict_parked';
+      entry.fatalReason = 'repeated connection conflicts; manual review required';
+    } else if (entry.disconnectCounters.badSessionParked) {
+      entry.status = 'bad_session_parked';
+      entry.fatalReason = 'WhatsApp rejected the saved session; manual review required';
+    }
     entry.reconnector = createReconnector({
       baseMs: opts.reconnectBaseMs || 3000,
       maxMs: opts.reconnectMaxMs || 60_000,
@@ -163,6 +491,7 @@ function createSessionManager(opts) {
     entry.expiryTimer = setTimeout(() => {
       if (entry.connected || entry.auth?.creds?.registered || entry.stopped) return;
       mark(entry, 'expired');
+      emit({ type: 'expired', number: entry.number });
       void retire(entry, 'Linking code expired');
     }, pendingLifetimeMs);
     entry.expiryTimer.unref?.();
@@ -172,13 +501,7 @@ function createSessionManager(opts) {
     if (!entry.pairNumber || entry.requestStarted || entry.stopped || entry.sock !== sock || entry.auth?.creds?.registered) return;
     entry.requestStarted = true;
     try {
-      if (entry.number && !canPair(entry.number)) {
-        throw Object.assign(new Error('Number is no longer enabled'), { statusCode: 403 });
-      }
       const code = await sock.requestPairingCode(entry.pairNumber);
-      if (entry.number && !canPair(entry.number)) {
-        throw Object.assign(new Error('Number is no longer enabled'), { statusCode: 403 });
-      }
       if (entry.stopped || entry.sock !== sock) return;
       if (!code) throw new Error('No code was returned');
       const result = { code: String(code), issuedAt: Date.now(), expiresInSeconds: Math.floor(codeLifetimeMs / 1000) || 1 };
@@ -190,9 +513,7 @@ function createSessionManager(opts) {
     } catch (err) {
       if (entry.stopped || entry.sock !== sock) return;
       log.warn(`Could not request a linking code: ${err?.message || err}`);
-      settlePair(entry, Object.assign(new Error(err?.statusCode === 403
-        ? 'This number is no longer enabled.'
-        : 'WhatsApp could not issue a linking code. Please try again.'), { statusCode: err?.statusCode === 403 ? 403 : 502 }));
+      settlePair(entry, Object.assign(new Error('WhatsApp could not issue a linking code. Please try again.'), { statusCode: 502 }));
       if (entry.number) {
         mark(entry, 'expired');
         void retire(entry, 'Linking request failed');
@@ -201,7 +522,7 @@ function createSessionManager(opts) {
   }
 
   async function connect(entry) {
-    if (stopped || entry.stopped) return null;
+    if (stopped || entry.stopped || entry.status === 'conflict_parked' || entry.status === 'bad_session_parked') return null;
     if (entry.starting) return entry.starting;
     entry.starting = (async () => {
       if (entry.sock) {
@@ -210,32 +531,74 @@ function createSessionManager(opts) {
         entry.connected = false;
         old.__superseded = true;
         sockets.setOffline(entry.id, old);
+        // Fully retire the previous generation: no listener and no websocket
+        // of the old socket may survive into the new connection and fight it
+        // (a surviving close handler is how a bot ends up replacing itself).
+        try { old.ev?.removeAllListeners?.(); } catch { /* best effort */ }
+        try { old.ws?.close?.(); } catch { /* best effort */ }
         try { await old.end(new Error('reconnecting')); } catch { /* already closed */ }
       }
+      // A close can race with an accepted creds.update. Reloading first may
+      // see missing/stale credentials, or allow an older write to overwrite
+      // the replacement socket's newer state. Drain the previous generation.
+      await Promise.allSettled([...entry.credentialWrites]);
+      if (stopped || entry.stopped) return null;
+      // Never discard the only current in-memory credentials after a failed
+      // save. Let the reconnect scheduler retry persistence before reloading.
+      if (entry.credentialSaveError && entry.saveCreds) {
+        await entry.saveCreds();
+        entry.credentialSaveError = null;
+      }
+      if (stopped || entry.stopped) return null;
       entry.requestStarted = false;
-      const auth = await opts.loadAuthState(entry.dir);
+      let auth;
+      try {
+        // A number that finished linking must load its saved login. A missing
+        // or damaged login is never replaced with a blank one.
+        auth = await opts.loadAuthState(entry.dir, { requireExisting: Boolean(entry.number) && entry.status === 'active' });
+      } catch (err) {
+        if (!AUTH_FATAL.has(err?.code)) throw err;
+        // Missing/damaged credentials can never connect — for the owner as
+        // well as linked numbers. Stop loudly with the data preserved rather
+        // than letting Baileys continue with a blank login.
+        entry.fatalReason = err.code === 'AUTH_MISSING' ? 'its saved login is missing' : 'its saved login is damaged';
+        entry.reconnector.stop();
+        if (entry.number) {
+          log.error(`Linked +${entry.number} cannot start: ${entry.fatalReason}. Its stored data was left untouched.`);
+          mark(entry, 'logged_out');
+        } else {
+          entry.status = 'logged_out';
+          log.error(`The owner account cannot start: ${entry.fatalReason}. Its stored data was left untouched.`);
+        }
+        notify();
+        return null;
+      }
       if (stopped || entry.stopped) return null;
       entry.auth = auth.state;
+      entry.saveCreds = auth.saveCreds;
       const version = await opts.getVersion();
       if (stopped || entry.stopped) return null;
-      const sock = opts.makeSocket({ auth: auth.state, version });
+      const sock = opts.makeSocket({
+        auth: auth.state,
+        version,
+        sessionId: entry.id,
+        accountNumber: entry.number,
+        // Real message-retry support: Baileys can now answer retry requests
+        // from peers' phones instead of failing every one of them.
+        getMessage: (key) => entry.messageStore.getMessage(key),
+        msgRetryCounterCache: entry.retryCache,
+        messageStore: entry.messageStore,
+      });
       sock.__sessionId = entry.id;
       sock.__sessionDir = entry.dir;
       sock.__accountNumber = entry.number;
-      // Resolve the claim at dispatch time: legacy sessions may be bound after
-      // this socket starts, and a transferred claim must never inherit usage.
-      sock.__memberUsageScope = () => {
-        const record = entry.number && manifest.accounts[entry.number];
-        if (!record || record.attempt !== entry.attempt || !allowed(entry.number)) return null;
-        return { number: entry.number, sessionId: entry.attempt, claimToken: record.claim };
-      };
       sock.__canRespond = () => !stopped && (!entry.number || (
         entry.connected && entry.status === 'active' &&
-        manifest.accounts[entry.number]?.attempt === entry.attempt && allowed(entry.number)
+        manifest.accounts[entry.number]?.attempt === entry.attempt
       ));
       entry.sock = sock;
-      // A long-running command can finish after approval is revoked or after
-      // its socket is replaced. Recheck at send time as well as at dispatch.
+      // A long-running command can finish after its socket was replaced or the
+      // number was removed. Recheck at send time as well as at dispatch.
       if (typeof sock.sendMessage === 'function') {
         const sendMessage = sock.sendMessage;
         sock.sendMessage = function (...args) {
@@ -248,13 +611,19 @@ function createSessionManager(opts) {
 
       sock.ev.on('creds.update', () => {
         if (entry.stopped || sock.__superseded || entry.sock !== sock) return;
-        const write = Promise.resolve().then(() => auth.saveCreds()).then(() => {
-          if (entry.number && entry.auth?.creds?.registered && !entry.stopped) {
+        // Serialize saves so an older completion cannot mask a newer failure.
+        const write = entry.credentialWriteTail.then(() => auth.saveCreds()).then(() => {
+          entry.credentialSaveError = null;
+          if (entry.number && entry.auth?.creds?.registered && !entry.stopped && entry.status !== 'logged_out') {
             mark(entry, 'active');
             if (entry.expiryTimer) clearTimeout(entry.expiryTimer);
             entry.expiryTimer = null;
           }
-        }).catch((err) => log.error(`Could not save WhatsApp credentials: ${err?.message || err}`));
+        }).catch((err) => {
+          entry.credentialSaveError = err;
+          log.error(`Could not save WhatsApp credentials: ${err?.message || err}`);
+        });
+        entry.credentialWriteTail = write;
         entry.credentialWrites.add(write);
         void write.then(() => entry.credentialWrites.delete(write), () => entry.credentialWrites.delete(write));
       });
@@ -274,32 +643,72 @@ function createSessionManager(opts) {
           if (entry.number) mark(entry, 'active');
           else entry.status = 'active';
           entry.reconnector.reset();
+          // A proven connection clears every per-code storm counter.
+          resetDisconnectCounters(entry.disconnectCounters);
+          saveDisconnectCounters(entry);
+          entry.lastCloseKind = '';
+          entry.replayDrain.markConnectionOpen(Date.now());
           entry.retryNoticeAt = 0;
+          entry.openedAt = Date.now();
+          entry.lastInboundAt = entry.openedAt;
           sockets.setOnline(entry.id, sock);
+          trackPause(entry);
           try { opts.onOpen?.(sock); } catch (err) { log.warn(`Connection handler failed: ${err.message}`); }
           notify();
         } else if (update.connection === 'close') {
           entry.connected = false;
+          entry.reconnects += 1;
           sockets.setOffline(entry.id, sock);
           const statusCode = update.lastDisconnect?.error?.output?.statusCode;
-          if (statusCode === opts.loggedOutCode) {
+          entry.lastCloseCode = Number.isInteger(statusCode) ? statusCode : -1;
+          entry.lastCloseAt = Date.now();
+          // Per-code policy (see reconnect.js): a conflict is not a logout,
+          // a banned number is not retried forever, a 503 is not retried at
+          // full speed, and a 408 storm eventually refreshes the WA version.
+          const plan = planDisconnect(entry.disconnectCounters, {
+            statusCode: Number.isInteger(statusCode) ? statusCode : null,
+            message: disconnectMessage(update.lastDisconnect?.error),
+            loggedOutCode: opts.loggedOutCode,
+            random: opts.disconnectRandom,
+          });
+          entry.lastCloseKind = plan.kind;
+          saveDisconnectCounters(entry);
+          if (plan.invalidateVersion) {
+            try { (opts.invalidateVersion || opts.onVersionStale)?.(); } catch { /* version refresh is best effort */ }
+          }
+          if (plan.parked) {
             entry.reconnector.stop();
+            const parkedState = plan.kind === 'conflict' ? 'conflict_parked' : 'bad_session_parked';
+            entry.fatalReason = plan.kind === 'conflict'
+              ? 'Repeated connection conflicts; check for another process using this login, then run .heal.'
+              : 'WhatsApp rejected this saved session; verify the login before running .heal.';
+            if (entry.number) mark(entry, parkedState);
+            else entry.status = parkedState;
+            settlePair(entry, Object.assign(new Error('This login needs manual review before it can reconnect.'), { statusCode: 409 }));
+            emit({ type: 'attention_required', number: entry.number, kind: plan.kind, reason: entry.fatalReason });
+            log.error(`${entry.number ? `Linked +${entry.number}` : 'Owner account'} parked after repeated ${plan.kind === 'conflict' ? 'connection conflicts' : 'bad-session responses'}; automatic retries stopped.`);
+          } else if (plan.fatal) {
+            entry.reconnector.stop();
+            entry.fatalReason = plan.kind === 'forbidden'
+              ? 'WhatsApp refused this account (403) three times; the number may be banned'
+              : 'WhatsApp logged the device out';
             if (entry.number) mark(entry, 'logged_out');
             else entry.status = 'logged_out';
-            try { opts.onRevoked?.(entry.number ? `linked:${entry.number}` : 'primary', entry.attempt || 'primary'); } catch { /* recovery retry is independent */ }
             settlePair(entry, Object.assign(new Error('WhatsApp logged out. Request a new linking code.'), { statusCode: 409 }));
-            log.warn('A WhatsApp session was logged out. Its credentials were preserved.');
+            log.warn(`${entry.number ? `Linked +${entry.number}` : 'The owner account'} was logged out by WhatsApp. Its credentials were preserved.`);
           } else {
-            const delay = entry.reconnector.schedule();
-            if (delay !== false) {
+            let delay = plan.delayMs;
+            if (delay !== null && policyDelayCapMs) delay = Math.min(delay, policyDelayCapMs);
+            const scheduled = delay === null ? entry.reconnector.schedule() : entry.reconnector.schedule(delay);
+            if (scheduled !== false) {
               const code = Number.isInteger(statusCode) ? statusCode : 'unknown';
               // Do not log the raw disconnect object: it can contain session details.
               const now = Date.now();
-              const message = `WhatsApp connection closed (status ${code}); retrying in ${delay}ms.`;
+              const message = `WhatsApp connection closed (status ${code}); retrying in ${scheduled}ms.`;
               entry.drops = (entry.drops || []).filter((at) => now - at < 10 * 60_000);
               entry.drops.push(now);
               const quietFor5Min = !entry.retryNoticeAt || now - entry.retryNoticeAt >= 5 * 60_000;
-              if (TRANSIENT_CLOSE_CODES.has(statusCode)) {
+              if (TRANSIENT_CLOSE_CODES.has(statusCode) || QUIET_CLOSE_KINDS.has(plan.kind)) {
                 // Network blips and WhatsApp-requested restarts (408, 428, 515, ...)
                 // reconnect by themselves: keep them out of the console unless
                 // they pile up, which means the host's network is unstable.
@@ -307,9 +716,14 @@ function createSessionManager(opts) {
                   entry.retryNoticeAt = now;
                   log.warn(`WhatsApp connection is unstable: ${entry.drops.length} drops in 10 min (last status ${code}). Check the host's network.`);
                 } else log.debug?.(message);
+              } else if (plan.kind === 'conflict') {
+                if (quietFor5Min) {
+                  entry.retryNoticeAt = now;
+                  log.warn(`${entry.number ? `Linked +${entry.number}: ` : ''}WhatsApp connection replaced (status ${code}); reconnecting in ${scheduled}ms. Close other instances using this number if this repeats.`);
+                } else log.debug?.(message);
               } else if (quietFor5Min) {
                 entry.retryNoticeAt = now;
-                log.warn(message);
+                log.warn(`${entry.number ? `Linked +${entry.number}: ` : ''}${message}`);
               } else log.debug?.(message);
             }
           }
@@ -318,20 +732,30 @@ function createSessionManager(opts) {
       });
 
       sock.ev.on('messages.upsert', ({ messages = [], type }) => {
-        if (type !== 'notify' || entry.stopped || entry.sock !== sock || !entry.connected || !sock.__canRespond()) return;
+        if (entry.stopped || entry.sock !== sock) return;
+        entry.lastInboundAt = Date.now();
+        if (type !== 'notify' || !entry.connected) return;
+        if (!sock.__canRespond()) { trackPause(entry, { dropped: true }); return; }
         const now = Date.now();
         for (const [key, at] of entry.seen) if (now - at > 5 * 60_000) entry.seen.delete(key);
         for (const msg of messages) {
           const from = msg?.key?.remoteJid;
           const id = msg?.key?.id;
-          if (!msg?.message || !id || !from || opts.isSystemJid?.(from)) continue;
+          if (!msg?.message || !id || !from) continue;
+          // Keep every deliverable message for Baileys retry requests, even
+          // ones we will not act on (backlog, system chats).
+          try { entry.messageStore.storeMessage(from, msg); } catch { /* the store is bounded and best effort */ }
+          if (opts.isSystemJid?.(from)) continue;
+          // Post-reconnect backlog is not new work: drop it while the drain
+          // window is open instead of re-running stale commands in a burst.
+          if (entry.replayDrain.isReplayMessage(msg, now)) continue;
           const key = `${from}:${id}`;
           if (entry.seen.has(key)) continue;
           const sentAt = Number(msg.messageTimestamp) * 1000;
           if (sentAt && now - sentAt > 5 * 60_000) continue;
           entry.seen.set(key, now);
           Promise.resolve().then(() => {
-            // Approval or the socket can change before this microtask runs.
+            // The socket can change before this microtask runs.
             if (entry.stopped || entry.sock !== sock || !entry.connected || !sock.__canRespond()) return;
             return opts.onMessage(sock, msg);
           }).catch((err) => {
@@ -361,17 +785,20 @@ function createSessionManager(opts) {
   async function start() {
     if (started) return;
     started = true;
+    staleTimer = setInterval(() => { void checkStale(); }, staleCheckMs);
+    staleTimer.unref?.();
+    maintainTimer = setInterval(() => { void maintain().catch((err) => log.warn(`Connection upkeep failed: ${err?.message || err}`)); }, maintainMs);
+    maintainTimer.unref?.();
     const tasks = [startEntry(primary)];
     for (const entry of entries.values()) {
       if (!entry.number || entry.status === 'logged_out' || entry.status === 'expired') continue;
-      const creds = credentialsOnDisk(entry.dir);
-      // An interrupted registration, including a crash just after the open
-      // event but before credentials were saved, must be linked again.
-      if (!creds?.registered) {
-        mark(entry, 'expired');
-        continue;
+      if (entry.status === 'pending') {
+        // An interrupted registration, including a crash just after the open
+        // event but before credentials were saved, must be linked again.
+        if (!credentialsOnDisk(entry.dir)?.registered) { mark(entry, 'expired'); continue; }
+        mark(entry, 'active');
       }
-      if (creds?.registered && entry.status === 'pending') mark(entry, 'active');
+      // Linked numbers always come back after a restart.
       tasks.push(startEntry(entry));
     }
     await Promise.all(tasks);
@@ -383,16 +810,15 @@ function createSessionManager(opts) {
 
   async function doRequestPair(number) {
     if (stopped) throw Object.assign(new Error('WhatsApp service is stopping.'), { statusCode: 503 });
-    if (manifestError) throw Object.assign(new Error('Linked-account index is unavailable. Restore its backup first.'), { statusCode: 503 });
-    if (!canPair(number)) throw Object.assign(new Error('Approve and enable this number for linking.'), { statusCode: 403 });
+    if (manifestError) throw Object.assign(new Error(indexUnavailableMessage), { statusCode: 503 });
     if (primary.status !== 'logged_out' && primaryNumber() === number) {
-      throw Object.assign(new Error('This WhatsApp account is already linked. Wait for it to reconnect if necessary.'), { statusCode: 409 });
+      throw Object.assign(new Error('That is the owner number, which is already the main connection.'), { statusCode: 409 });
     }
     const old = entries.get(`linked:${number}`);
     // Registration may complete just before the async credentials save updates
     // the manifest. Never replace that newly registered socket on a retry.
     if (old && (old.status === 'active' || (old.status === 'pending' && (old.auth?.creds?.registered || credentialsOnDisk(old.dir)?.registered)))) {
-      throw Object.assign(new Error('This WhatsApp account is already linked. Wait for it to reconnect if necessary.'), { statusCode: 409 });
+      throw Object.assign(new Error('This number is already linked. Send .remove first if you want to link it again.'), { statusCode: 409 });
     }
     if (old?.pairResult && !old.stopped && Date.now() < old.pairResult.issuedAt + codeLifetimeMs) return old.pairResult;
     const existingCount = [...entries.values()].filter((e) => e.number && ['pending', 'active'].includes(e.status)).length;
@@ -400,18 +826,15 @@ function createSessionManager(opts) {
       throw Object.assign(new Error('The linked-account limit has been reached.'), { statusCode: 409 });
     }
     if (old) await retire(old);
-    // Retirement can await socket or credential I/O. Shutdown or an approval
-    // change during that wait must not create a fresh generation afterwards.
+    // Retirement can await socket or credential I/O. Shutdown during that wait
+    // must not create a fresh generation afterwards.
     if (stopped) throw Object.assign(new Error('WhatsApp service is stopping.'), { statusCode: 503 });
-    if (!canPair(number)) throw Object.assign(new Error('Approve and enable this number for linking.'), { statusCode: 403 });
 
     const attempt = crypto.randomBytes(12).toString('hex');
     // Baileys writes individual keys using the process umask. Restrict the
     // enclosing new directories even on hosts with a permissive default umask.
     fs.mkdirSync(path.join(linkedRoot, number, attempt), { recursive: true, mode: 0o700 });
-    let claim = '';
-    try { claim = String(opts.getClaim?.(number) || ''); } catch { /* no recoverable claim yet */ }
-    writeRecord(number, { attempt, state: 'pending', ...(/^[a-f0-9]{64}$/.test(claim) ? { claim } : {}) });
+    writeRecord(number, { attempt, state: 'pending' });
     const entry = newEntry({ id: `linked:${number}`, number, attempt, state: 'pending', pairNumber: number });
     entries.set(entry.id, entry);
     const pending = waitForCode(entry);
@@ -438,92 +861,82 @@ function createSessionManager(opts) {
     return flight;
   }
 
+  // `.sessionid`: build the recovery string for one account (the caller's own
+  // session by default). Contains the full login snapshot — handle like a password.
+  function recoveryString(target) {
+    const raw = String(target || '');
+    let entry = raw ? entries.get(raw) : primary;
+    if (!entry && raw) {
+      const number = raw.replace(/\D/g, '');
+      entry = NUMBER_RE.test(number) ? entries.get(`linked:${number}`) : null;
+    }
+    if (!entry) throw Object.assign(new Error('That number is not linked.'), { statusCode: 404 });
+    const result = authStore.createRecoveryString(entry.dir, {
+      secret: opts.recoverySecret,
+      account: entry.number || 'owner',
+    });
+    return { ...result, number: entry.number || null, role: entry.number ? 'linked' : 'owner' };
+  }
+
   function status() {
     const accounts = [];
     for (const entry of entries.values()) {
       const number = entry.number || primaryNumber();
       if (!number) continue;
-      let state = entry.connected ? 'connected' : entry.status === 'pending' ? 'awaiting_link' : entry.status === 'active' ? 'connecting' : entry.status;
-      if (entry.number && entry.status === 'active' && !allowed(entry.number)) state = 'paused';
+      const state = entry.connected ? 'connected' : entry.status === 'pending' ? 'awaiting_link' : entry.status === 'active' ? 'connecting' : entry.status;
       const record = entry.number ? manifest.accounts[entry.number] : null;
       accounts.push({ number, state, ...(entry.attempt ? { sessionId: entry.attempt } : {}),
-        ...(/^[a-f0-9]{64}$/.test(record?.claim || '') ? { claimToken: record.claim } : {}),
         ...(record?.linkedAt ? { linkedAt: record.linkedAt } : {}) });
     }
     const online = accounts.filter((a) => a.state === 'connected');
     return { connected: online.length > 0, botNumber: online[0]?.number || null, accounts };
   }
 
-  // Revoke only the explicitly identified additional session. An old queued
-  // unlink must never disconnect a newer pairing or the legacy primary socket.
-  async function doUnlinkAccount(rawNumber, expectedSessionId) {
-    const number = String(rawNumber || '').replace(/\D/g, '');
-    const attempt = String(expectedSessionId || '');
-    if (!NUMBER_RE.test(number) || !ATTEMPT_RE.test(attempt)) {
-      throw Object.assign(new Error('Invalid linked session.'), { statusCode: 400 });
-    }
+  // `.remove <number>`: log the device out of WhatsApp (best effort), then
+  // forget the number completely. Only linked numbers can be removed, never
+  // the owner.
+  async function doRemoveAccount(number) {
     const entry = entries.get(`linked:${number}`);
-    if (!entry || entry.attempt !== attempt || manifest.accounts[number]?.attempt !== attempt) {
-      throw Object.assign(new Error('This linking session has changed. Refresh and try again.'), { statusCode: 409 });
+    if (!entry || !manifest.accounts[number]) {
+      throw Object.assign(new Error('That number is not linked.'), { statusCode: 404 });
     }
-    if (entry.status === 'logged_out' || entry.status === 'expired') {
-      await retire(entry, 'Session unlinked');
-      return { number, sessionId: attempt, unlinked: true };
+    // Stop listening first so the logout below is not reported as a WhatsApp logout.
+    entry.stopped = true;
+    entry.reconnector.stop();
+    let loggedOut = false;
+    const sock = entry.sock;
+    if (sock && entry.connected && entry.status === 'active' && typeof sock.logout === 'function') {
+      let timer;
+      try {
+        await Promise.race([
+          sock.logout('Removed by the owner'),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('logout timed out')), logoutTimeoutMs); }),
+        ]);
+        loggedOut = true;
+      } catch (err) { log.warn(`+${number} could not be logged out of WhatsApp (${err?.message || err}); removing it here anyway.`); }
+      finally { clearTimeout(timer); }
     }
-    if (!entry.connected || !entry.sock || typeof entry.sock.logout !== 'function') {
-      throw Object.assign(new Error('The linked number is offline. Try again when it reconnects.'), { statusCode: 503 });
-    }
-    // Baileys sends WhatsApp's remove-companion-device request. Do not claim
-    // success, remove approval, or delete credentials when that request fails.
-    await entry.sock.logout('Unlinked from the dashboard');
-    mark(entry, 'logged_out');
-    try { opts.onRevoked?.(`linked:${number}`, attempt); } catch { /* recovery retry is independent */ }
-    await retire(entry, 'Session unlinked');
-    return { number, sessionId: attempt, unlinked: true };
+    await retire(entry, 'Number removed');
+    dropRecord(number);
+    dropDisconnectCounters(entry);
+    entries.delete(entry.id);
+    try { removeCredentials(number); } catch (err) { log.warn(`Could not delete the stored login of +${number}: ${err?.message || err}`); }
+    notify();
+    return { number, loggedOut };
   }
 
-  function unlinkAccount(rawNumber, expectedSessionId) {
+  function removeAccount(rawNumber) {
     if (stopped) return Promise.reject(Object.assign(new Error('WhatsApp service is stopping.'), { statusCode: 503 }));
     const number = String(rawNumber || '').replace(/\D/g, '');
-    const attempt = String(expectedSessionId || '');
-    const key = `${number}:${attempt}`;
-    if (unlinks.has(key)) return unlinks.get(key).operation;
-    const operation = doUnlinkAccount(rawNumber, expectedSessionId);
-    const item = { number, attempt, operation };
-    unlinks.set(key, item);
-    const forget = () => { if (unlinks.get(key) === item) unlinks.delete(key); };
-    void operation.then(forget, forget);
+    if (!NUMBER_RE.test(number)) return Promise.reject(Object.assign(new Error('Enter a valid international WhatsApp number.'), { statusCode: 400 }));
+    if (removals.has(number)) return removals.get(number);
+    const operation = doRemoveAccount(number).finally(() => { if (removals.get(number) === operation) removals.delete(number); });
+    removals.set(number, operation);
     return operation;
   }
 
-  function refreshPermissions() {
-    for (const entry of entries.values()) {
-      // Legacy manifests did not record an ownership generation. Bind them once
-      // to the current authoritative snapshot; future ownership changes never rebind.
-      if (entry.number && manifest.accounts[entry.number] && !manifest.accounts[entry.number].claim && canPair(entry.number)) {
-        let claim = ''; try { claim = String(opts.getClaim?.(entry.number) || ''); } catch { /* retry on next sync */ }
-        if (/^[a-f0-9]{64}$/.test(claim)) {
-          try { writeRecord(entry.number, { ...manifest.accounts[entry.number], claim }); opts.onClaimBound?.(entry.dir); } catch { /* preserve the old manifest */ }
-        }
-      }
-      const existingClaim = entry.number && manifest.accounts[entry.number]?.claim;
-      let currentClaim = '';
-      try { if (entry.number) currentClaim = String(opts.getClaim?.(entry.number) || ''); } catch { /* keep session paused */ }
-      if (opts.enforceClaims && existingClaim && /^[a-f0-9]{64}$/.test(currentClaim) && existingClaim !== currentClaim) {
-        // A transferred/re-created portal claim must not inherit the prior
-        // owner's WhatsApp socket. Preserve its files but allow a fresh link.
-        mark(entry, 'expired');
-        try { opts.onRevoked?.(`linked:${entry.number}`, entry.attempt); } catch { /* recovery retry is independent */ }
-        void retire(entry, 'Number ownership changed');
-        continue;
-      }
-      if (entry.connected && entry.sock && (!entry.number || allowed(entry.number))) sockets.setOnline(entry.id, entry.sock);
-    }
-    notify();
-  }
-
   async function reconnectAll() {
-    await Promise.all([...entries.values()].filter((e) => !e.stopped && (e === primary ? e.status !== 'logged_out' : e.status === 'active')).map(async (entry) => {
+    await Promise.all([...entries.values()].filter((e) => !e.stopped && (e === primary ? !['logged_out', 'conflict_parked', 'bad_session_parked'].includes(e.status) : e.status === 'active')).map(async (entry) => {
       entry.reconnector.reset();
       await startEntry(entry);
     }));
@@ -543,36 +956,26 @@ function createSessionManager(opts) {
   function stop() {
     if (stopPromise) return stopPromise;
     stopped = true;
+    if (staleTimer) { clearInterval(staleTimer); staleTimer = null; }
+    if (maintainTimer) { clearInterval(maintainTimer); maintainTimer = null; }
     stopPromise = (async () => {
       const errors = [];
-      // Stop accepting new unlinks, but give accepted ones a short chance to
-      // finish normally before retiring sockets and flushing recovery.
-      const completed = await settleWithin([...unlinks.values()].map((item) => item.operation), unlinkShutdownTimeoutMs);
-      if (!completed) {
-        // The server may process logout even if its reply never arrives. Queue a
-        // generation-scoped recovery revocation before backup stops so a late
-        // success cannot resurrect that session. Local credentials are retained;
-        // the unlink itself remains pending and is never reported as successful.
-        for (const { number, attempt } of unlinks.values()) {
-          // This attempt may have been replaced while logout was in flight.
-          // A generation-scoped revocation is safe even after replacement.
-          if (!NUMBER_RE.test(number) || !ATTEMPT_RE.test(attempt)) continue;
-          try { opts.onRevoked?.(`linked:${number}`, attempt); }
-          catch { log.warn('Could not queue recovery revocation for an incomplete WhatsApp unlink.'); }
-        }
-        errors.push(new Error('WhatsApp unlink did not finish before shutdown; its outcome is unknown and recovery revocation was requested. Local credentials were preserved.'));
-      }
+      // Give an accepted removal a short chance to finish before retiring sockets.
+      const completed = await settleWithin([...removals.values()], logoutTimeoutMs);
+      if (!completed) errors.push(new Error('A number removal did not finish before shutdown; its outcome is unknown.'));
       // Baileys socket.end() is asynchronous too; a stuck close must not consume
-      // the entire process budget and prevent other sessions from backing up.
+      // the entire process budget and prevent other sessions from closing.
       const retired = await settleWithin([...entries.values()].map((entry) => retire(entry, 'Service stopping')), retirementShutdownTimeoutMs);
       if (!retired) errors.push(new Error('A WhatsApp socket or credential write did not finish before shutdown.'));
       else for (const result of retired) if (result.status === 'rejected') errors.push(new Error('A WhatsApp session could not be retired.', { cause: result.reason }));
+      // Last chance for queued auth-mirror pushes to land before we exit.
+      try { await authStore.flushMirrorPushes(); } catch { /* mirror is best effort */ }
       if (errors.length) throw new AggregateError(errors, 'WhatsApp session shutdown was incomplete.');
     })();
     return stopPromise;
   }
 
-  return { start, stop, requestPair, unlinkAccount, status, refreshPermissions, reconnectAll };
+  return { start, stop, requestPair, removeAccount, status, health, heal, reconnectAll, pruneCaches, recoveryString, recoveredAccounts, _checkStale: checkStale, _maintain: maintain };
 }
 
 module.exports = { createSessionManager };

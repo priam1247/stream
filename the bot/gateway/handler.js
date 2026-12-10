@@ -9,16 +9,19 @@ const { loadCommands } = require('./registry');
 const { isSystemJid } = require('../lib/jid');
 const { safeErrorMessage } = require('../lib/userErrors');
 const telemetry = require('../lib/telemetry');
-const memberTelemetry = require('./users/usage');
 const accountSockets = require('../lib/accountSockets');
 const log = require('../lib/logger')('commands');
 const guards = require('./guards');
+const workerPool = require('../lib/workers/pool');
 const registry = require('./registry');
 const { reactToCommand, isOwner, isStrictOwner, buildExtra } = require('./ctx');
 
 // A command that never settles must not hold a chat forever; it counts as a
 // failure toward the circuit breaker. Commands may export their own timeoutMs.
-const DEFAULT_TIMEOUT_MS = Number(process.env.COMMAND_TIMEOUT_MS) || 30 * 60 * 1000;
+const configuredTimeout = Number(process.env.COMMAND_TIMEOUT_MS);
+const DEFAULT_TIMEOUT_MS = Number.isFinite(configuredTimeout) && configuredTimeout > 0
+  ? Math.max(1000, Math.min(3 * 60 * 60 * 1000, configuredTimeout))
+  : 30 * 60 * 1000;
 
 // Load all commands
 const commands = loadCommands();
@@ -83,13 +86,17 @@ const getQuotedMessageId = (content) =>
   null;
 
 // Execute an explicitly prefixed command. Unknown commands are ignored.
-async function runCommand(sock, msg, name, args, { from, sender, senderIds }) {
+async function runCommand(sock, msg, name, args, { from, sender, senderIds, isGuest = false }) {
   const invoked = String(name || '').toLowerCase();
   const command = commands.get(invoked);
   if (!command) return false;
 
   // ownerOnly = the configured owner only; admins get just the commands marked adminOk.
-  if (command.ownerOnly && !isStrictOwner(senderIds, sock.__sessionDir) &&
+  // linkedOk = also open to an approved linked number acting from its own
+  // account (never to an allowed guest). The command itself scopes what such a
+  // number can touch (see commands/users).
+  const linkedOk = command.linkedOk === true && !isGuest;
+  if (command.ownerOnly && !linkedOk && !isStrictOwner(senderIds, sock.__sessionDir) &&
       !(command.adminOk && isOwner(senderIds, sock.__sessionDir))) {
     await sock.sendMessage(from, { text: config.messages.ownerOnly }, { quoted: msg });
     return true;
@@ -112,40 +119,71 @@ async function runCommand(sock, msg, name, args, { from, sender, senderIds }) {
   // add the generic command reaction as a duplicate.
   if (!['song', 'video', 'dramabox'].includes(command.name)) await reactToCommand(sock, msg, from, command.name || invoked);
   telemetry.recordCommand(command.name || invoked);
-  try { memberTelemetry.recordCommand(command.name || invoked, sock.__memberUsageScope?.()); }
-  catch { /* personal analytics must not interrupt command execution */ }
-  const timeoutMs = Number(command.timeoutMs) || DEFAULT_TIMEOUT_MS;
+  const requestedTimeout = Number(command.timeoutMs);
+  const timeoutMs = Number.isFinite(requestedTimeout) && requestedTimeout > 0
+    ? Math.max(1000, Math.min(3 * 60 * 60 * 1000, requestedTimeout))
+    : DEFAULT_TIMEOUT_MS;
   let timer;
+  // Heavy commands (worker: true) run in a separate, short-lived process so a
+  // big download or a crash can never freeze or take down the WhatsApp side.
+  const ctx = { from, sender, senderIds, commandName: invoked };
+  const commandAbort = new AbortController();
+  const isolated = workerPool.shouldIsolate(command);
+  const running = isolated
+    ? require('../lib/jobQueue').runInLane('heavy', () => workerPool.runCommand({ command, sock, msg, args: args || [], ctx }))
+    : command.execute(sock, msg, args || [], buildExtra(sock, msg, { ...ctx, signal: commandAbort.signal }));
   try {
     await Promise.race([
-      command.execute(
-        sock,
-        msg,
-        args || [],
-        buildExtra(sock, msg, { from, sender, senderIds, commandName: invoked }),
-      ),
+      running,
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(Object.assign(new Error(`.${command.name || invoked} timed out`), { code: 'COMMAND_TIMEOUT' })), timeoutMs);
+        timer = setTimeout(() => {
+          commandAbort.abort(Object.assign(new Error('command timed out'), { code: 'COMMAND_TIMEOUT' }));
+          reject(Object.assign(new Error(`.${command.name || invoked} timed out`), { code: 'COMMAND_TIMEOUT' }));
+        }, timeoutMs);
       }),
     ]);
-  } catch (err) {
-    log.warn(`${label} ✗ ${took()} (${String(err?.code || err?.message || 'failed').slice(0, 120)})`);
+  } catch (error) {
+    if (error?.code === 'COMMAND_TIMEOUT') { try { running?.cancel?.(); } catch { /* best effort */ } }
+    log.warn(`${label} ✗ ${took()} (${String(error?.code || error?.message || 'failed').slice(0, 120)})`);
     telemetry.recordFailure('command');
     // Crash isolation: only this command's folder is counted and, after
     // repeated failures, switched off. Everything else keeps running.
-    try {
-      if (registry.recordFailure(command.name || invoked)) {
-        log.warn(`.${command.name || invoked} switched off after repeated failures`);
-        await sock.sendMessage(from, { text: `⛔ .${command.name || invoked} keeps failing and was switched off. Owner can re-enable with .on ${command.name || invoked}` }, selections.quoteOpts(msg));
-      }
-    } catch { /* breaker notices are best effort */ }
-    throw err;
+    await announceBreakerTrip(sock, msg, command, from);
+    // Reported here, once. Rethrowing let handleMessage's catch report the same
+    // failure a second time, so a failing command sent two messages.
+    await replyWithError(sock, msg, from, senderIds, error);
+    return true;
   } finally {
     clearTimeout(timer);
   }
   registry.recordSuccess(command.name || invoked);
   log.info(`${label} ✓ ${took()}`);
   return true;
+}
+
+/** One chat reply for a failure: safe for a guest, detailed for the owner. */
+async function replyWithError(sock, msg, from, senderIds, error) {
+  try {
+    await sock.sendMessage(from, {
+      text: safeErrorMessage(error, { isOwner: isOwner(senderIds, sock.__sessionDir) }),
+    }, selections.quoteOpts(msg));
+  } catch (sendError) {
+    if (!sendError?.message?.includes('rate-overlimit')) {
+      console.error('Error sending error message:', sendError);
+    }
+  }
+}
+
+/** Tell the chat when the breaker has just switched a command off. */
+async function announceBreakerTrip(sock, msg, command, from) {
+  try {
+    const name = command.name;
+    if (!registry.recordFailure(name)) return;
+    log.warn(`.${name} switched off after repeated failures`);
+    await sock.sendMessage(from, {
+      text: `⛔ .${name} keeps failing and was switched off. Owner can re-enable with .on ${name}`,
+    }, selections.quoteOpts(msg));
+  } catch { /* breaker notices are best effort */ }
 }
 
 // Tap-selector & "reply with a number" answers are resolved here.
@@ -197,22 +235,20 @@ const handleMessage = async (sock, msg) => {
   let mayReply = false;
   let guestIds = null;
   try {
-    // Each socket serves only commands sent by its own approved WhatsApp
-    // account (see gateway/guards.js): sender-only, approved-only, and a
-    // message is claimed by exactly one socket, so group members never overlap.
+    // Who may be answered, and by which socket, is decided in one place:
+    // gateway/guards.js decide() (roles: owner, linked, allowed).
     if (!msg?.message) return;
     if (isEditedMessage(msg)) return;
-    // Allowed users are answered only in groups, by the number that allowed them.
-    let guest = null;
     if (msg.key?.fromMe !== true) {
       // Cheap pre-check: other people's messages without the prefix are dropped
-      // before any whitelist lookup, so busy groups cost nothing.
+      // before any allow-list lookup, so busy groups cost nothing.
       const pre = getMessageContent(msg);
       if (!pre || !String(extractBody(pre) || '').trim().startsWith(config.prefix)) return;
-      guest = guards.evaluateAllowedUser(sock, msg);
-      if (!guest.allow) return;
-      guestIds = guest.senderIds;
-    } else if (!guards.evaluate(sock, msg).allow) return;
+    }
+    const verdict = guards.decide(sock, msg);
+    if (!verdict.allow) return;
+    const guest = verdict.role === 'allowed' ? verdict : null;
+    if (guest) guestIds = guest.senderIds;
 
     const from = msg.key.remoteJid;
     if (isSystemJid(from)) return;
@@ -244,7 +280,7 @@ const handleMessage = async (sock, msg) => {
     if (await handleSelection(sock, msg, commandText, { from, sender, senderIds, quotedMessageId })) return;
 
     const args = commandText.split(/\s+/);
-    await runCommand(sock, msg, args.shift(), args, { from, sender, senderIds });
+    await runCommand(sock, msg, args.shift(), args, { from, sender, senderIds, isGuest: Boolean(guest) });
 
   } catch (error) {
     console.error('Error in message handler:', error);
@@ -257,18 +293,10 @@ const handleMessage = async (sock, msg) => {
       return;
     }
 
-    try {
-      // Never leak stack traces, paths, or internal error text into the chat.
-      const sender = sock.__accountNumber ? `${sock.__accountNumber}@s.whatsapp.net` : sock.user?.id;
-      const senderIds = guestIds || [sender, sock.user?.id, sock.user?.lid].filter(Boolean);
-      await sock.sendMessage(msg.key.remoteJid, {
-        text: safeErrorMessage(error, { isOwner: isOwner(senderIds, sock.__sessionDir) }),
-      }, { quoted: msg });
-    } catch (e) {
-      if (!e?.message?.includes('rate-overlimit')) {
-        console.error('Error sending error message:', e);
-      }
-    }
+    // Never leak stack traces, paths, or internal error text into the chat.
+    const sender = sock.__accountNumber ? `${sock.__accountNumber}@s.whatsapp.net` : sock.user?.id;
+    const senderIds = guestIds || [sender, sock.user?.id, sock.user?.lid].filter(Boolean);
+    await replyWithError(sock, msg, msg.key.remoteJid, senderIds, error);
   }
 };
 

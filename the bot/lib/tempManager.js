@@ -100,13 +100,6 @@ function deleteTempFile(filePath) {
  * Delete multiple temp files
  * @param {string[]} filePaths - Array of file paths to delete
  */
-function deleteTempFiles(filePaths) {
-  if (!Array.isArray(filePaths)) return;
-  
-  filePaths.forEach(filePath => {
-    deleteTempFile(filePath);
-  });
-}
 
 // Files/stamps a running job still needs. The periodic cleanup and the memory
 // watchdog skip anything whose name starts with a held key.
@@ -143,7 +136,7 @@ module.exports = {
   getTempDir,
   createTempFilePath,
   deleteTempFile,
-  deleteTempFiles,
+  
   TEMP_DIR
 };
 

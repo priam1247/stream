@@ -38,13 +38,17 @@ module.exports = [
         `📥 Downloads: ${t.downloadsSuccess} ok · ${t.failedTotal} failed`,
         `💾 RAM: ${(mem.rss / 1048576).toFixed(0)} MB`,
         `💿 Disk: ${disk.folderUsedMB.toFixed(0)} / ${disk.budgetMB} MB`,
-        (() => {
-          try {
-            const b = require('../../lib/dbBackup').latest();
-            if (!b || !b.createdAt) return '💾 Data backup: none yet';
-            const mins = Math.max(0, Math.round((Date.now() - Date.parse(b.createdAt)) / 60000));
-            return `💾 Data backup: ${mins < 60 ? `${mins} min` : `${Math.round(mins / 60)} h`} ago (${b.count} kept)`;
-          } catch { return '💾 Data backup: unavailable'; }
+        ...(() => {
+          const rows = require('../../lib/accountSockets').health();
+          if (!rows.length) return [];
+          const ago = (ms) => (ms == null ? 'nothing yet' : ms < 60_000 ? `${Math.round(ms / 1000)}s ago` : ms < 3_600_000 ? `${Math.round(ms / 60_000)} min ago` : `${(ms / 3_600_000).toFixed(1)} h ago`);
+          return ['', '*ACCOUNTS*', ...rows.map((r) => {
+            const down = r.state === 'logged_out' || r.state === 'expired';
+            const icon = r.state === 'answering' ? '✅' : down ? '❌' : r.state === 'paused' ? '⛔' : '🔄';
+            const drop = r.lastClose ? ` · last drop ${r.lastClose.code} ${ago(r.lastClose.ago)}` : '';
+            const hint = r.state === 'logged_out' ? ` — send .pair ${r.number} to link again` : '';
+            return `${icon} ${r.role === 'owner' ? 'Owner' : 'Linked'} +${r.number} — ${r.state}${r.reason ? ` (${r.reason})` : ''} · last message heard ${ago(r.lastInboundAgo)} · ${r.reconnects} reconnect${r.reconnects === 1 ? '' : 's'}${drop}${hint}`;
+          })];
         })(),
         '',
         '*DOWNLOAD SERVICE*',
@@ -70,6 +74,23 @@ module.exports = [
     },
   },
 
+  {
+    name: 'heal',
+    aliases: ['fixlinks'],
+    category: 'admin',
+    description: 'Check every linked number and reconnect the ones that are stuck',
+    usage: '.heal [all]',
+    ownerOnly: true,
+    async execute(sock, msg, args, extra) {
+      await react(sock, msg, '🔄');
+      const accounts = require('../../lib/accountSockets');
+      const rows = await accounts.heal({ all: /^all$/i.test(String(args?.[0] || '')), skip: accounts.sessionKey(sock), signal: extra.signal });
+      await react(sock, msg, '✅');
+      if (!rows.length) return extra.reply('ℹ️ No accounts to check.');
+      const icon = (r) => (r === 'ok' ? '✅' : /paused/.test(r) ? '⛔' : '🔄');
+      return extra.reply(['🩺 *ACCOUNT CHECK*', ...rows.map((x) => `${icon(x.result)} ${x.role === 'owner' ? 'Owner' : 'Linked'} +${x.number} — ${x.result}`)].join('\n'));
+    },
+  },
   {
     name: 'restart',
     aliases: ['reboot'],

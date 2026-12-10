@@ -38,68 +38,30 @@ const displayName = (raw, fallback) => {
   return value && !/zafar|\bbot\b/i.test(value) ? value : fallback;
 };
 // WhatsApp documents cap at 2 GB: that is the download ceiling too.
-const movieCapDefault = Math.min(2000, Number(env.VIDEO_MAX_MB || 2000));
+// Download size cap = WhatsApp's 2 GB file limit.
+const UNLIMITED_MB = 2000; // WhatsApp max file size (2 GB)
+const movieCapDefault = UNLIMITED_MB;
 
 module.exports = {
-  ownerNumber: list(env.OWNER_NUMBER, '265894016453'),
+  // No built-in owner or admins: both come only from the private environment.
+  // index.js refuses to start when OWNER_NUMBER is empty.
+  ownerNumber: list(env.OWNER_NUMBER),
   // Bot admins: full owner-level access, no need to .allow them
-  adminNumbers: list(env.ADMIN_NUMBERS, '265997564836,265986741036,265894016451'),
-  ownerName: list(env.OWNER_NAME),
+  adminNumbers: list(env.ADMIN_NUMBERS),
 
   botName: displayName(env.BOT_NAME, 'WhatsApp'),
   prefix: env.PREFIX || '.',
   sessionName: env.SESSION_NAME || 'session',
   // Katabump has no environment-variable panel — set the real value here.
-  // ZaFarBot! session string from your pairing/auth step.
-  sessionID: env.SESSION_ID || '',
 
   packname: displayName(env.PACK_NAME, 'Stickers'),
 
-  // Credentials are read only from the private environment; none are copied
-  // from XJX's source. The resolver behavior follows its media API sequence.
-  xjxMedia: {
-    knightbotApiKey: env.XJX_KNIGHTBOT_API_KEY || '',
-    apissupremeApiKey: env.XJX_APISSUPREME_API_KEY || '',
-    apixKey: env.XJX_APIX_KEY || env.APIX_KEY || '',
-    audioFormat: env.XJX_SONG_AUDIO_FORMAT || '320kbps',
-    timeoutMs: Number(env.XJX_MEDIA_TIMEOUT_MS || 60000),
-  },
-
   // Gronka API (https://api.gronka.dev). When GRONKA_API_KEY is set it is the
-  // single source for .song, .video, .fb and .instagram (no backup provider).
+  // only download source for .song, .video, .mfind, .embed, .tiktok, .fb and .instagram.
   gronka: {
     apiKey: env.GRONKA_API_KEY || '',
     baseUrl: env.GRONKA_API_URL || 'https://api.gronka.dev',
     timeoutMs: Number(env.GRONKA_TIMEOUT_MS || 180000),
-  },
-
-  // Gifted API (optional fallback downloader for other media commands).
-  giftedApi: {
-    baseUrl: env.GIFTED_API_URL || 'https://api.gifted.co.ke',
-    apiKey: env.GIFTED_API_KEY || '',
-  },
-
-  // ─── Optional local media engine (other sites and YouTube fallback) ───────
-  ytdlp: {
-    cookiesFile: env.YOUTUBE_COOKIES_FILE || '', // path to cookies.txt
-    cookies: env.YOUTUBE_COOKIES || '',          // raw Netscape text, base64, or JSON export
-    proxy: env.YTDLP_PROXY || '',                // e.g. http://user:pass@host:port
-    ipv4: true,                                  // force IPv4 (IPv6 egress is often blocked)
-    fragments: Number(env.YTDLP_FRAGMENTS || 4),
-    // Total time a local media-engine job may spend trying player clients
-    // before it gives up (prevents a hopeless download from hanging for an hour).
-    deadlineMs: Number(env.YTDLP_DEADLINE_MS || 45 * 60 * 1000),
-  },
-
-
-  // ─── Remote downloader fallbacks (used only when yt-dlp cannot do it) ────
-  // Cobalt (github.com/imputnet/cobalt) instances. Community instances come and
-  // go: override with COBALT_INSTANCES="https://a,https://b" (or from WhatsApp
-  // with `.ytdl engine` for a status view). Set useDefaultInstances:false to
-  // rely only on the ones you configure.
-  cobalt: {
-    instances: String(env.COBALT_INSTANCES || '').split(',').map(s => s.trim()).filter(Boolean),
-    useDefaultInstances: env.COBALT_USE_DEFAULTS === 'false' ? false : true,
   },
 
   // ─── Search picker for catalog search commands ───────────────────────────
@@ -108,13 +70,12 @@ module.exports = {
     // SEARCH_PICKER=true enables numbered search results where supported.
     picker: /^(1|true|yes)$/i.test(String(env.SEARCH_PICKER || '')),
     maxResults: Math.max(1, Math.min(10, Number(env.SEARCH_RESULTS || 5))),
-    ttlMinutes: Math.max(1, Number(env.SEARCH_TTL_MINUTES || 5)),
   },
 
   // ─── Shared media limits and music-source delivery settings ───────────────
   song: {
-    maxMB: 120,
-    maxMinutes: Number(env.SONG_MAX_MINUTES || 180),
+    maxMB: UNLIMITED_MB,
+    maxMinutes: 0,   // 0 = no length limit
     // 'document' preserves the filename; 'audio' sends a playable audio bubble.
     sendAs: env.SONG_SEND_AS || 'document',
   },
@@ -122,8 +83,8 @@ module.exports = {
     // Local/catalog video commands keep 720p; XJX's .video command uses 480p.
     defaultQuality: 720,
     // WhatsApp documents top out at 2 GB; anything over 50 MB goes as a document.
-    maxMB: Number(env.VIDEO_MAX_MB || 2000),
-    maxMinutes: Number(env.VIDEO_MAX_MINUTES || 0),   // 0 = no length limit
+    maxMB: UNLIMITED_MB,
+    maxMinutes: 0,   // 0 = no length limit
   },
   media: {
     diskMinFreeMB: Number(env.MEDIA_DISK_MIN_FREE_MB ?? 1200),
@@ -150,22 +111,9 @@ module.exports = {
   timezone: env.TZ || 'Africa/Blantyre',
 
   // Set PAIR_NUMBER (full WhatsApp number, digits only, country code first,
-  // e.g. 265991234567) to log in with a pairing code instead of scanning a
-  // QR — or leave empty to pair interactively from the web dashboard.
+  // e.g. 265991234567) to log the OWNER in with a pairing code instead of
+  // scanning a QR. Other numbers are linked from WhatsApp with `.pair <number>`.
   pairNumber: env.PAIR_NUMBER || '',
-
-  // ─── Dashboard outbound sync ─────────────────────────────────────────────
-  // The bot only ever connects outward to the dashboard; the dashboard has no
-  // inbound route into this process.
-  //
-  //   BOT_SYNC_TOKEN         shared secret the dashboard also stores
-  //   DASHBOARD_URL          dashboard origin, enables outbound sync
-  admin: {
-    syncToken: env.BOT_SYNC_TOKEN || '',
-    dashboardUrl: (env.DASHBOARD_URL || '').replace(/\/+$/, ''),
-    syncMinutes: Number(env.DASHBOARD_SYNC_MINUTES || 5),
-    syncIntervalMs: Number(env.DASHBOARD_SYNC_INTERVAL_MS || 10_000),
-  },
 
   // ─── Movies & series (.movie / .series) ──────────────────────────────────
   // Keyless metadata and source providers work without account tokens.
@@ -204,10 +152,10 @@ module.exports = {
 
     defaultQuality: Number(env.MOVIE_QUALITY || 720),
     // WhatsApp send ceiling (used by the engine's own ranking) …
-    maxSendMB: Number(env.MOVIE_MAX_MB || movieCapDefault),
+    maxSendMB: movieCapDefault,
     // … and the download cap. Above maxSendMB files are still sent: the bot
     // puts anything bigger than drimeThresholdMB on Drime and posts the link.
-    maxDownloadMB: Number(env.MOVIE_MAX_DOWNLOAD_MB || movieCapDefault),
+    maxDownloadMB: movieCapDefault,
     minFreeMB: Number(env.MOVIE_MIN_FREE_MB || 800),  // refuse a download below this
     diskSizeMultiplier: Number(env.MOVIE_DISK_SIZE_MULTIPLIER ?? 1.5),
     diskOverheadMB: Number(env.MOVIE_DISK_OVERHEAD_MB ?? 400),
@@ -230,7 +178,6 @@ module.exports = {
     dryRun: env.MOVIE_DRY_RUN === '1',                // resolve only, send the link
 
     // Legacy switch for deployments that disable direct torrent downloads.
-    skipTorrentWithoutDebrid: env.SKIP_TORRENT_WITHOUT_DEBRID !== 'false',
   },
 
   // ─── Drime Cloud Storage (drime.cloud) ───────────────────────────────────
