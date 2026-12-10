@@ -1,5 +1,7 @@
 'use strict';
 
+const selections = require('../../lib/selections');
+
 /**
  * .embed — inspect a public embed/player link, or deliver its audio/video.
  *
@@ -11,15 +13,16 @@
  * The URL shapes come from spences10/sveltekit-embed (MIT), a Svelte 5
  * collection of iframe embed components. WhatsApp cannot render an iframe, so
  * this command reports the two URL forms and forwards the canonical link to
- * the keyless music sources / yt-dlp pipeline when a download is requested.
+ * the Gronka download service when a download is requested.
  */
 
 const config = require('../../config');
-const YT = require('../../lib/youtube/youtubedl');
+const { extractUrl } = require('../../lib/publicMediaDownload');
 const musicSources = require('../../lib/music/deliver');
-const { QUALITIES } = require('../../lib/downloads/pipeline');
+const QUALITIES = [144, 240, 360, 480, 720, 1080];
 
 module.exports = {
+  worker: true, // runs in a download worker process (lib/workers)
   name: 'embed',
   aliases: ['linkinfo', 'unembed'],
   category: 'media',
@@ -28,7 +31,7 @@ module.exports = {
 
   async execute(sock, msg, args, extra) {
     const chatId = extra?.from || msg.key.remoteJid;
-    const say = (text) => sock.sendMessage(chatId, { text }, { quoted: msg });
+    const say = (text) => sock.sendMessage(chatId, { text }, selections.quoteOpts(msg));
 
     const rest = [];
     let kind = null;
@@ -79,7 +82,7 @@ module.exports = {
         input = rest.slice(0, -1).join(' ').trim();
       }
     }
-    const url = YT.extractUrl(input);
+    const url = extractUrl(input);
     if (!url) return say(`Usage: ${module.exports.usage}`);
 
     const info = musicSources.parseEmbed(url);

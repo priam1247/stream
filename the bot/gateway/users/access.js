@@ -1,111 +1,173 @@
 /**
- * ZaFar Bot — Access Control Helpers
+ * ZaFar Bot — Allowed users (the `.allow` list)
  *
- * Shared by handler.js, gateway/dashboard/sync.js and commands/admin/users.js.
+ * Shared by gateway/guards.js and commands/users.
  *
- * - Atomic whitelist writes (temp file + fsync + rename) with a last-good .bak
- * - Corrupt whitelist.json recovers from .bak or in-memory last-good state and
- *   NEVER silently degrades to "no users" (which would wipe members on the next
- *   allow/sync write).
+ * - allowed.json holds the numbers a session allowed with `.allow`. Only the
+ *   WhatsApp commands write it.
+ * - Atomic writes (one transaction) with a last-good copy kept in memory.
+ * - A corrupt allowed.json recovers from .bak or the in-memory last-good state
+ *   and NEVER silently degrades to "no users" (which would wipe the list on
+ *   the next allow/disallow write).
  */
 
 const fs = require('fs');
 const path = require('path');
 const { jidVariants } = require('../../lib/jid');
-const { writeJsonAtomic, readJsonSafe } = require('../../lib/jsonStore');
+const accountSockets = require('../../lib/accountSockets');
+const { writeJsonAtomic, readJsonSafe, documentExists } = require('../../lib/jsonStore');
 
 const DB_PATH = path.join(__dirname, '../../database');
-const WHITELIST_DB = path.join(DB_PATH, 'whitelist.json');
+const ALLOWED_DB = path.join(DB_PATH, 'allowed.json');
+// Older versions kept `.allow` entries inside whitelist.json. They are copied
+// once into allowed.json if that file does not exist yet; whitelist.json is
+// never written again.
+const LEGACY_DB = path.join(DB_PATH, 'whitelist.json');
 
-const isValidWL = (d) => Boolean(d && typeof d === 'object' && Array.isArray(d.users));
+const isValidList = (d) => Boolean(d && typeof d === 'object' && Array.isArray(d.users));
 
 if (!fs.existsSync(DB_PATH)) fs.mkdirSync(DB_PATH, { recursive: true });
-if (!fs.existsSync(WHITELIST_DB) && !fs.existsSync(`${WHITELIST_DB}.bak`)) {
-  writeJsonAtomic(WHITELIST_DB, { users: [] });
-}
 
-// ─── Whitelist cache (10s TTL) + last-good memory copy ────────────────────────
+// ─── Cache (10s TTL) + last-good memory copy ──────────────────────────────────
 
-let _wlCache = null;
+let _cache = null;
 let _lastGood = null;
-let _wlCorrupt = false;
-let _wlTime = 0;
+let _corrupt = false;
+let _time = 0;
 const CACHE_TTL = 10_000;
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
 
-const readWL = ({ force = false, filePath = WHITELIST_DB } = {}) => {
-  const isDefaultFile = filePath === WHITELIST_DB;
-  if (isDefaultFile && !force && !_wlCorrupt && _wlCache && Date.now() - _wlTime < CACHE_TTL) {
-    return _wlCache;
-  }
+// One-time move of old `.allow` entries. Copies only.
+function seedAllowedFromLegacy() {
+  let legacy = [];
+  try {
+    const res = readJsonSafe(LEGACY_DB, { defaultValue: { users: [] }, validate: isValidList });
+    if (!res.ok) return false; // retry once it is readable
+    legacy = res.data.users;
+  } catch { return false; }
+  const users = legacy
+    .filter((u) => u && (u.allowedVia || u.addedBy === 'whatsapp'))
+    .map((u) => ({
+      number: u.number,
+      ...(Array.isArray(u.alt) && u.alt.length ? { alt: u.alt } : {}),
+      ...(u.label ? { label: u.label } : {}),
+      addedBy: 'whatsapp',
+      ...(u.allowedVia ? { allowedVia: u.allowedVia } : {}),
+      enabled: u.enabled !== false,
+      addedAt: Number(u.addedAt) || Date.now(),
+    }));
+  writeJsonAtomic(ALLOWED_DB, { users });
+  return true;
+}
 
-  const res = readJsonSafe(filePath, {
-    defaultValue: { users: [] },
-    validate: isValidWL,
+// Collapse entries that are the same person (any shared PN/LID) into the OLDEST one,
+// keeping its Parent (allowedVia) and merging every known ID into `alt`.
+function dedupeUsers(users) {
+  const ids = users.map((u) => {
+    const set = jidVariants([u.number, ...(u.alt || [])].filter(Boolean).map(String));
+    [u.number, ...(u.alt || [])].filter(Boolean).forEach((x) => set.add(String(x)));
+    return set;
   });
+  const used = new Set();
+  const out = [];
+  let changed = false;
+  for (let i = 0; i < users.length; i++) {
+    if (used.has(i)) continue;
+    const group = [i];
+    const all = new Set(ids[i]);
+    used.add(i);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (let j = 0; j < users.length; j++) {
+        if (used.has(j) || ![...ids[j]].some((x) => all.has(x))) continue;
+        used.add(j); group.push(j); ids[j].forEach((x) => all.add(x)); grew = true;
+      }
+    }
+    if (group.length === 1) { out.push(users[i]); continue; }
+    changed = true;
+    const members = group.map((k) => users[k]);
+    const base = members.reduce((a, b) => (Number(b.addedAt) || Infinity) < (Number(a.addedAt) || Infinity) ? b : a);
+    const alt = [...all].filter((x) => x !== String(base.number));
+    out.push({ ...base, ...(alt.length ? { alt } : {}) });
+  }
+  return { users: out, changed };
+}
 
+const readAllowed = ({ force = false, filePath = ALLOWED_DB } = {}) => {
+  const isDefaultFile = filePath === ALLOWED_DB;
+  if (isDefaultFile && !force && !_corrupt && _cache && Date.now() - _time < CACHE_TTL) return _cache;
+  if (isDefaultFile && !documentExists(ALLOWED_DB) && !seedAllowedFromLegacy()) return { users: [] };
+
+  const res = readJsonSafe(filePath, { defaultValue: { users: [] }, validate: isValidList });
   if (res.ok) {
     if (!res.exists) {
       try { writeJsonAtomic(filePath, res.data); } catch { /* ignore */ }
     }
+    if (isDefaultFile && Array.isArray(res.data.users)) {
+      const d = dedupeUsers(res.data.users);
+      if (d.changed) {
+        res.data = { ...res.data, users: d.users };
+        try { writeJsonAtomic(filePath, res.data); } catch { /* ignore */ }
+      }
+    }
     if (isDefaultFile) {
-      _wlCache = res.data;
+      _cache = res.data;
       _lastGood = clone(res.data);
-      _wlCorrupt = false;
-      _wlTime = Date.now();
+      _corrupt = false;
+      _time = Date.now();
     }
     return res.data;
   }
 
-  // Corrupt on disk AND no valid .bak — try in-memory last-good copy first
-  if (isDefaultFile && _lastGood && isValidWL(_lastGood)) {
-    console.error('[accessControl] whitelist.json corrupted on disk — restoring from in-memory last-good copy');
+  // Corrupt on disk AND no valid .bak — try the in-memory last-good copy first
+  if (isDefaultFile && _lastGood && isValidList(_lastGood)) {
+    console.error('[accessControl] allowed.json corrupted on disk — restoring from in-memory last-good copy');
     try { writeJsonAtomic(filePath, _lastGood); } catch { /* ignore */ }
-    _wlCache = clone(_lastGood);
-    _wlCorrupt = false;
-    _wlTime = Date.now();
-    return _wlCache;
+    _cache = clone(_lastGood);
+    _corrupt = false;
+    _time = Date.now();
+    return _cache;
   }
 
   if (isDefaultFile) {
-    _wlCorrupt = true;
-    _wlCache = null;
+    _corrupt = true;
+    _cache = null;
   }
   const err = new Error(
     `${path.basename(filePath)} is corrupt and has no valid .bak backup — refusing to treat it as an empty user list`
   );
-  err.code = 'WHITELIST_CORRUPT';
+  err.code = 'ALLOWED_CORRUPT';
   console.error(`[accessControl] ${err.message}`);
   throw err;
 };
 
-const writeWL = (data, { filePath = WHITELIST_DB, forceRecovery = false } = {}) => {
-  if (!isValidWL(data)) {
-    throw new Error('Refusing to write invalid whitelist payload (expected { users: [...] })');
+const writeAllowed = (data, { filePath = ALLOWED_DB, forceRecovery = false } = {}) => {
+  if (!isValidList(data)) {
+    throw new Error('Refusing to write invalid allowed-users payload (expected { users: [...] })');
   }
-  const isDefaultFile = filePath === WHITELIST_DB;
-  if (isDefaultFile && _wlCorrupt && !forceRecovery) {
-    const err = new Error('Refusing to overwrite corrupt whitelist.json before manual/backup recovery');
-    err.code = 'WHITELIST_CORRUPT';
+  const isDefaultFile = filePath === ALLOWED_DB;
+  if (isDefaultFile && _corrupt && !forceRecovery) {
+    const err = new Error('Refusing to overwrite corrupt allowed.json before manual/backup recovery');
+    err.code = 'ALLOWED_CORRUPT';
     throw err;
   }
 
   writeJsonAtomic(filePath, data);
   if (isDefaultFile) {
-    _wlCache = data;
+    _cache = data;
     _lastGood = clone(data);
-    _wlCorrupt = false;
-    _wlTime = Date.now();
+    _corrupt = false;
+    _time = Date.now();
   }
   return true;
 };
 
 const _resetCacheForTests = () => {
-  _wlCache = null;
+  _cache = null;
   _lastGood = null;
-  _wlCorrupt = false;
-  _wlTime = 0;
+  _corrupt = false;
+  _time = 0;
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -123,13 +185,8 @@ const findUserIndex = (users, ids, sessionDir = null) => {
   return users.findIndex(u => v.has(u.number) || (u.alt || []).some(a => v.has(a)));
 };
 
-// Records predating approvals have no approval field and retain their access.
-// A pending pairing must never be treated as approved even if a malformed or
-// stale snapshot also says enabled=true.
-const isApprovedUser = (user) => Boolean(user && user.enabled !== false && user.pairAllowed !== true &&
-  (user.approval == null || user.approval === 'approved'));
-const canPairUser = (user) => Boolean(isApprovedUser(user) || (user?.pairAllowed === true &&
-  (user.approval == null || user.approval === 'pending')));
+// An entry with `enabled: false` is paused and does not count.
+const isApprovedUser = (user) => Boolean(user && user.enabled !== false);
 
 const findAllowedUserIndex = (users, ids, sessionDir = null) => {
   const idx = findUserIndex(users, ids, sessionDir);
@@ -137,16 +194,25 @@ const findAllowedUserIndex = (users, ids, sessionDir = null) => {
   return isApprovedUser(users[idx]) ? idx : -1;
 };
 
+/**
+ * The Parent of an allowed user: the linked number (session) that allowed them.
+ * Entries with no recorded parent belong to the Owner's own session, never to
+ * "whoever answers first".
+ */
+const parentOf = (user) => String(user?.allowedVia || accountSockets.PRIMARY_SESSION);
+const isParentSession = (user, sock) => parentOf(user) === accountSockets.sessionKey(sock);
+
 // ─── Exports ──────────────────────────────────────────────────────────────────
 
 module.exports = {
-  WHITELIST_DB,
-  readWL,
-  writeWL,
+  ALLOWED_DB,
+  readAllowed,
+  writeAllowed,
   cleanNumber,
   findUserIndex,
   findAllowedUserIndex,
   isApprovedUser,
-  canPairUser,
+  parentOf,
+  isParentSession,
   _resetCacheForTests,
 };

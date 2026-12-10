@@ -4,9 +4,10 @@
 
 // Keep .env, session/ and other cwd-relative runtime files with the bot even
 // when the entry point is started from the repository root or a panel script.
+const path = require('node:path');
 process.chdir(__dirname);
 
-// Baileys/jsdom and the built-in SQLite job store need a current Node runtime.
+// Baileys and the built-in SQLite store need a current Node runtime.
 // Give panel users an actionable message before a dependency crashes on load.
 const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 13)) {
@@ -26,36 +27,70 @@ if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 13)) {
   }
 })();
 
+// There is no built-in owner. Without OWNER_NUMBER nobody could run owner
+// commands, so fail with one clear line instead of starting half-configured.
+(function checkOwner() {
+  const { ownerNumber } = require('./config');
+  if (!ownerNumber.length) {
+    console.error('❌ OWNER_NUMBER is not set. Add your WhatsApp number (digits only, with country code) to .env or the panel variables.');
+    console.error('   Example: OWNER_NUMBER=265XXXXXXXXX   (optional extra admins: ADMIN_NUMBERS=265AAA...,265BBB...)');
+    process.exit(1);
+  }
+})();
+
 // Production by default: skips the pino-pretty worker thread + dev overhead.
 // Override with NODE_ENV=development when debugging locally.
 process.env.NODE_ENV = process.env.NODE_ENV || 'production';
 
-// The Scribd search + download panel is a separate server in `scribd/`.
-// This bot does not start it; the dashboard talks to it independently.
+// Refuse to open WhatsApp credentials if another live process is already using
+// this data directory. For multi-host deployments, keep this path on shared
+// storage or configure BOT_INSTANCE_LOCK_FILE to a shared lease location.
+let instanceLock = null;
+try {
+  const dbPath = path.resolve(String(process.env.BOT_DB || path.join(__dirname, 'database', 'bot.sqlite')));
+  const lockPath = process.env.BOT_INSTANCE_LOCK_FILE || path.join(path.dirname(dbPath), '.bot-instance.lock');
+  instanceLock = require('./lib/instanceLock').acquireInstanceLock({ filePath: lockPath });
+} catch (error) {
+  console.error(`❌ ${error?.code === 'BOT_INSTANCE_LOCKED' ? error.message : 'Could not acquire the bot instance lock; refusing to start.'}`);
+  process.exit(1);
+}
+const releaseInstanceLock = () => {
+  try { instanceLock?.release(); } catch (error) { console.warn(`Could not release bot instance lock: ${error?.message || error}`); }
+  instanceLock = null;
+};
+process.once('exit', releaseInstanceLock);
 
-const { formatArgs, redactArg, safeText } = require('./lib/safeLog');
+// Database safety net, before anything else opens SQLite: if the live
+// database was lost or damaged (panel reinstall, overwritten file) and a
+// validated backup exists, put the backup back — logins included — instead
+// of starting empty and forcing everyone to pair again.
+try {
+  const sqliteStore = require('./lib/sqlite');
+  const restored = sqliteStore.restoreFromBackupIfNeeded();
+  if (restored.restored) console.log('Database restored from the last validated backup.');
+  if (!/^(0|false|no|off)$/i.test(String(process.env.DB_BACKUP || ''))) {
+    sqliteStore.startBackupScheduler({ log: console });
+  }
+} catch (err) { console.warn(`Database backup check failed: ${err?.message || err}`); }
+if (String(process.env.AUTH_MIRROR_URL || '').trim()) {
+  console.log('Remote auth mirror: configured (logins are mirrored off-container and restored automatically when missing locally).');
+}
+
+const { formatArgs, safeText, installConsoleFilter } = require('./lib/safeLog');
 const { initializeTempSystem } = require('./lib/tempManager');
 const { startCleanup, stopCleanup } = require('./lib/cleanup');
 const { startDiskGuard, stopDiskGuard } = require('./lib/diskGuard');
 initializeTempSystem();
-let cleanupSafe = false;
-try {
-  require('./lib/jobDelivery').protectPendingFiles();
-  cleanupSafe = true;
-} catch (err) {
-  console.error('Could not protect pending downloads; automatic cleanup is disabled until restart:', err.message);
-}
-if (cleanupSafe) {
-  startCleanup();
-  startDiskGuard();
-}
-const originalConsoleLog = console.log;
-const originalConsoleError = console.error;
-const originalConsoleWarn = console.warn;
+startCleanup();
+startDiskGuard();
 
 const forbiddenPatternsConsole = [
   'closing session',
   'closing open session',
+  'opening session',
+  'removing old closed session',
+  'migrating session',
+  'session already',
   'sessionentry',
   'prekey bundle',
   'pendingprekey',
@@ -70,35 +105,20 @@ const forbiddenPatternsConsole = [
   'basekey'
 ];
 
-console.log = (...args) => {
-  const message = formatArgs(args);
-  if (!forbiddenPatternsConsole.some(pattern => message.includes(pattern))) {
-    originalConsoleLog.apply(console, args.map(redactArg));
-  }
-};
-
-console.error = (...args) => {
-  const message = formatArgs(args);
-  if (!forbiddenPatternsConsole.some(pattern => message.includes(pattern))) {
-    originalConsoleError.apply(console, args.map(redactArg));
-  }
-};
-
-console.warn = (...args) => {
-  const message = formatArgs(args);
-  if (!forbiddenPatternsConsole.some(pattern => message.includes(pattern))) {
-    originalConsoleWarn.apply(console, args.map(redactArg));
-  }
-};
+// Covers console.info too: libsignal prints "Closing session: SessionEntry {...}"
+// (with private keys) through it.
+const { warn: originalConsoleWarn, error: originalConsoleError } = installConsoleFilter(forbiddenPatternsConsole);
 
 // Now safe to load libraries
 const pino = require('pino');
 const {
   default: makeWASocket,
-  useMultiFileAuthState,
   DisconnectReason,
   Browsers,
-  fetchLatestWaWebVersion
+  fetchLatestWaWebVersion,
+  fetchLatestBaileysVersion,
+  makeCacheableSignalKeyStore,
+  jidNormalizedUser
 } = require('@whiskeysockets/baileys');
 const qrcode = require('qrcode-terminal');
 const config = require('./config');
@@ -106,9 +126,6 @@ let handler = require('./gateway/handler');
 const { onReload } = require('./lib/hotReload');
 onReload((freshHandler) => { handler = freshHandler; });
 const { isSystemJid } = require('./lib/jid');
-const fs = require('fs');
-const path = require('path');
-const zlib = require('zlib');
 
 // Custom Pino logger with suppression for Baileys noise
 const createSuppressedLogger = (level = 'silent') => {
@@ -127,7 +144,6 @@ const createSuppressedLogger = (level = 'silent') => {
     'ephemeralkeypair',
     'indexinfo',
     'basekey',
-    'sessionentry',
     'ratchetkey'
   ];
 
@@ -152,107 +168,220 @@ const createSuppressedLogger = (level = 'silent') => {
         fatal: 5
       },
       // Redact sensitive fields
-      redact: ['registrationId', 'ephemeralKeyPair', 'rootKey', 'chainKey', 'baseKey']
+      redact: {
+        paths: ['registrationId', 'ephemeralKeyPair', 'rootKey', 'chainKey', 'baseKey',
+          '*.registrationId', '*.*.registrationId', '*.ephemeralKeyPair', '*.*.ephemeralKeyPair',
+          '*.rootKey', '*.*.rootKey', '*.chainKey', '*.*.chainKey', '*.baseKey', '*.*.baseKey',
+          '*.identityKey', '*.*.identityKey', '*.preKey', '*.*.preKey'],
+        censor: '[REDACTED]',
+      }
     });
   } catch (err) {
     // Fallback to basic pino without transport
     logger = pino({ level });
   }
 
-  // Wrap log methods to filter
-  const originalInfo = logger.info.bind(logger);
-  logger.info = (...args) => {
-    const msg = formatArgs(args);
-    if (!forbiddenPatterns.some(pattern => msg.includes(pattern))) {
-      originalInfo(...args);
-    }
-  };
+  // Filter and sanitize every emitted level, not only info. Pino field
+  // redaction remains a second layer for structured logs.
+  for (const method of ['info', 'warn', 'error', 'fatal']) {
+    if (typeof logger[method] !== 'function') continue;
+    const original = logger[method].bind(logger);
+    logger[method] = (...args) => {
+      const msg = formatArgs(args);
+      if (!forbiddenPatterns.some(pattern => msg.includes(pattern))) original(...args.map(safeText));
+    };
+  }
   logger.debug = () => { }; // Fully disable debug
   logger.trace = () => { }; // Fully disable trace
   return logger;
 };
 
-// Preserve the existing primary credentials and bootstrap older session strings
-// only when there is no credential file. Never overwrite an existing session.
-(function bootstrapLegacySession() {
-  if (!config.sessionID || !config.sessionID.startsWith('ZaFarBot!')) return;
-  try {
-    const encoded = config.sessionID.slice(config.sessionID.indexOf('!') + 1).replace('...', '');
-    if (!encoded) throw new Error('Empty session data');
-    const data = zlib.gunzipSync(Buffer.from(encoded, 'base64'));
-    const folder = path.resolve(config.sessionName);
-    fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-    const file = path.join(folder, 'creds.json');
-    if (!fs.existsSync(file)) fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
-  } catch (err) {
-    console.error('Could not load the supplied session data:', err.message);
-  }
-})();
 
 const { createSessionManager } = require('./gateway/sessions/manager');
-const { readWL, isApprovedUser, canPairUser } = require('./gateway/users/access');
-const FALLBACK_VERSION = [2, 3000, 1033141466];
 let versionPromise = null;
 let cachedVersion = null;
 let versionValidUntil = 0;
+let versionGeneration = 0;
+// The session manager calls this after a storm of 408 timeouts: ten in a
+// row usually means WhatsApp moved on and the cached version is the problem.
+// The next connection then fetches a fresh version instead of making an
+// eleventh identical attempt with a stale one.
+function invalidateWebVersion() {
+  versionGeneration += 1;
+  cachedVersion = null;
+  versionValidUntil = 0;
+  versionPromise = null;
+}
 function getWebVersion() {
   if (cachedVersion && Date.now() < versionValidUntil) return Promise.resolve(cachedVersion);
   if (!versionPromise) {
-    versionPromise = new Promise((resolve) => {
-      let done = false;
-      const finish = (version, isFallback = false) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        cachedVersion = version;
-        // Retry failed lookups sooner, but coalesce simultaneous connections.
-        versionValidUntil = Date.now() + (isFallback ? 5 * 60_000 : 60 * 60_000);
-        versionPromise = null;
-        resolve(version);
-      };
-      const timer = setTimeout(() => finish(FALLBACK_VERSION, true), 8000);
+    const generation = versionGeneration;
+    const fetchVersion = typeof fetchLatestBaileysVersion === 'function' ? fetchLatestBaileysVersion : fetchLatestWaWebVersion;
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Object.assign(new Error('WhatsApp web version lookup timed out'), { code: 'WA_VERSION_UNAVAILABLE' })), 8000);
       timer.unref?.();
-      Promise.resolve().then(() => fetchLatestWaWebVersion())
-        .then((result) => result?.version ? finish(result.version) : finish(FALLBACK_VERSION, true))
-        .catch(() => finish(FALLBACK_VERSION, true));
     });
+    versionPromise = Promise.race([Promise.resolve().then(() => fetchVersion()), timeout])
+      .then((result) => {
+        const version = result?.version;
+        if (!Array.isArray(version) || version.length !== 3 || version.some((part) => !Number.isSafeInteger(Number(part)) || Number(part) < 0)) {
+          throw Object.assign(new Error('WhatsApp web version lookup returned an invalid version'), { code: 'WA_VERSION_UNAVAILABLE' });
+        }
+        if (generation === versionGeneration) {
+          cachedVersion = version.map(Number);
+          versionValidUntil = Date.now() + 60 * 60_000;
+        }
+        return version.map(Number);
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        if (generation === versionGeneration) versionPromise = null;
+      });
   }
   return versionPromise;
 }
 
+// Durable home for per-account disconnect counters, so a panel restart in
+// the middle of a 408/440 storm does not reset the backoff to full speed.
+const disconnectStateStore = (() => {
+  const keyFor = (id) => `disconnect-counters:${String(id || 'primary')}`;
+  return {
+    read(id) {
+      try {
+        const row = require('./lib/sqlite').open().prepare('SELECT value FROM kv WHERE key = ?').get(keyFor(id));
+        return row ? JSON.parse(row.value) : null;
+      } catch { return null; }
+    },
+    write(id, counters) {
+      try {
+        require('./lib/sqlite').open().prepare(
+          'INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+        ).run(keyFor(id), JSON.stringify(counters), Date.now());
+      } catch { /* counters are an optimisation; losing them is safe */ }
+    },
+    delete(id) {
+      try { require('./lib/sqlite').open().prepare('DELETE FROM kv WHERE key = ?').run(keyFor(id)); } catch { /* best effort */ }
+    },
+  };
+})();
+
+// Process survival guards: an HTTP health endpoint + self-ping (started
+// before WhatsApp connects, so the host never sees an idle app) and a
+// memory watchdog that sheds caches before the panel OOM-kills us. Both
+// report counts only — never a number or session detail.
+let activeSessions = null;
+const { startKeepAliveServer, startMemoryWatchdog } = require('./lib/runtimeGuards');
+const keepAliveServer = /^(0|false|no|off)$/i.test(String(process.env.KEEPALIVE_SERVER || ''))
+  ? null
+  : startKeepAliveServer({
+    ports: process.env.PORT ? [Number(process.env.PORT)] : [5000, 3000, 8000, 4000],
+    host: '0.0.0.0',
+    status: () => (activeSessions ? activeSessions.status() : { connected: false, accounts: [] }),
+    selfPingUrl: process.env.APP_URL || process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '',
+    selfPingIntervalMs: Number(process.env.KEEPALIVE_PING_MS || 240_000),
+    log: console,
+  });
+const memoryWatchdog = /^(0|false|no|off)$/i.test(String(process.env.MEMORY_WATCHDOG || ''))
+  ? null
+  : startMemoryWatchdog({
+    intervalMs: Number(process.env.MEMORY_WATCHDOG_MS || 300_000),
+    log: console,
+    onPressure: () => (activeSessions ? activeSessions.pruneCaches() : null),
+  });
+
+// Owner notices (a number finished linking, WhatsApp logged one out, a code
+// expired) arrive in the owner's own chat. They never start with the prefix, so
+// the bot does not read them as commands.
+function tellOwner(text) {
+  try {
+    const accountSockets = require('./lib/accountSockets');
+    const candidates = [accountSockets.getOnline(), ...accountSockets.list()].filter(Boolean);
+    const sock = candidates.find((candidate) => typeof candidate.sendMessage === 'function');
+    const ownerNumber = String(config.ownerNumber?.[0] || '').replace(/\D/g, '');
+    if (!sock || !ownerNumber) { console.warn(`Owner notice not sent (no available WhatsApp connection): ${text}`); return; }
+    const ownerJid = jidNormalizedUser(`${ownerNumber}@s.whatsapp.net`);
+    Promise.resolve(sock.sendMessage(ownerJid, { text })).catch((err) => console.warn(`Owner notice failed: ${err?.message || err}`));
+  } catch (err) { console.warn(`Owner notice failed: ${err?.message || err}`); }
+}
+
+function onSessionEvent(event) {
+  const n = event?.number;
+  if (event?.type === 'attention_required') {
+    const account = n ? `Linked +${n}` : 'The owner account';
+    tellOwner(`🛑 ${account} is parked and automatic reconnects have stopped. ${event.kind === 'conflict' ? 'Check that no other bot or deployment is using this login.' : 'WhatsApp rejected the saved session; do not restore older credentials blindly.'} After resolving the cause, run ${config.prefix}heal to reconnect.`);
+    return;
+  }
+  if (!n) return;
+  if (event.type === 'linked') {
+    tellOwner(`✅ +${n} is linked. It stays connected until you send ${config.prefix}remove ${n}.`);
+  } else if (event.type === 'logged_out') {
+    tellOwner(`⚠️ +${n} was disconnected${event.reason ? ` (${event.reason})` : ''} and cannot reconnect by itself. Send ${config.prefix}pair ${n} to link it again, or ${config.prefix}remove ${n} to delete it.`);
+  } else if (event.type === 'expired') {
+    tellOwner(`⌛ The linking code for +${n} was not used in time. Send ${config.prefix}pair ${n} for a new one.`);
+  }
+}
+
 async function startService() {
-  const portalSyncConfigured = Boolean(config.admin?.dashboardUrl && config.admin?.syncToken);
-  let permissionsSynced = !portalSyncConfigured;
-  const { createSessionBackup } = require('./gateway/sessions/backup');
-  const backup = createSessionBackup({ sessionDir: config.sessionName, dashboardUrl: config.admin?.dashboardUrl,
-    token: config.admin?.syncToken, key: process.env.SESSION_BACKUP_KEY,
-    isEligible: (number, claim) => readWL().users.some((user) => String(user.number) === number && user.backupClaim === claim && canPairUser(user)) });
-  // Do not create a fresh manifest or credentials when recovery is unavailable.
-  await backup.restore();
   const sessions = createSessionManager({
   sessionDir: config.sessionName,
+  durableIndex: true, // store linked-account index with the SQLite auth state
   pairNumber: config.pairNumber,
   maxAccounts: Number(process.env.MAX_LINKED_ACCOUNTS || 20),
   loggedOutCode: DisconnectReason.loggedOut,
-  loadAuthState: (dir) => backup.wrapAuth(useMultiFileAuthState, dir),
+  disconnectStateStore,
+  invalidateVersion: invalidateWebVersion,
+  // Fresh/wiped deploy rescue: recovery strings supplied in the environment
+  // are installed for accounts that have no local login yet (never over one).
+  recoverySessions: (() => {
+    try {
+      return require('./lib/authStore').parseRecoveryEnv(
+        process.env.SESSION_IDS || process.env.LINKED_SESSION_IDS || '',
+        process.env.SESSION_ID || '',
+      );
+    } catch { return []; }
+  })(),
+  recoverySecret: process.env.SESSION_RECOVERY_SECRET || '',
+  // Login keys live in database/bot.sqlite (old session files are imported once).
+  loadAuthState: (dir, options) => require('./lib/authStore').useSqliteAuthState(dir, options),
   getVersion: getWebVersion,
-  makeSocket: ({ auth, version }) => makeWASocket({
-    version,
-    logger: createSuppressedLogger('silent'),
-    printQRInTerminal: false,
-    browser: Browsers.ubuntu('Chrome'),
-    auth,
-    syncFullHistory: false,
-    downloadHistory: false,
-    markOnlineOnConnect: false,
-    keepAliveIntervalMs: 20_000, // frequent pings keep idle panel/mobile networks from dropping the socket
-    connectTimeoutMs: 60_000,
-    getMessage: async () => undefined,
-  }),
-  isAllowed: (number) => permissionsSynced && readWL().users.some((user) => String(user.number) === number && isApprovedUser(user)),
-  canPair: (number) => permissionsSynced && readWL().users.some((user) => String(user.number) === number && canPairUser(user)),
-  enforceClaims: portalSyncConfigured,
-  getClaim: (number) => readWL().users.find((user) => String(user.number) === number && canPairUser(user))?.backupClaim || '',
+  makeSocket: ({ auth, version, getMessage, msgRetryCounterCache }) => {
+    // Cache Signal key lookups in memory: without this every encrypt/decrypt
+    // waits on a synchronous SQLite read, and under media load that latency
+    // is long enough for WhatsApp handshakes to time out.
+    let socketAuth = auth;
+    try {
+      if (typeof makeCacheableSignalKeyStore === 'function' && auth?.creds && auth?.keys) {
+        socketAuth = { creds: auth.creds, keys: makeCacheableSignalKeyStore(auth.keys, createSuppressedLogger('silent')) };
+      }
+    } catch { socketAuth = auth; }
+    return makeWASocket({
+      version,
+      logger: createSuppressedLogger('silent'),
+      printQRInTerminal: false,
+      browser: Browsers.ubuntu('Chrome'),
+      auth: socketAuth,
+      syncFullHistory: false,
+      downloadHistory: false,
+      markOnlineOnConnect: false,
+      keepAliveIntervalMs: 20_000, // frequent pings keep idle panel/mobile networks from dropping the socket
+      connectTimeoutMs: 60_000,
+      generateHighQualityLinkPreview: false,
+      // Real retry support from the per-account bounded store: a peer asking
+      // WhatsApp to resend a message now actually gets it.
+      getMessage: typeof getMessage === 'function' ? getMessage : async () => undefined,
+      msgRetryCounterCache,
+    });
+  },
+  // Idle = nothing downloading or queued, so a scheduled reconnect cannot cut a job off.
+  isBusy: () => {
+    try {
+      const q = require('./lib/jobQueue').stats();
+      const workers = require('./lib/workers/pool').stats();
+      return ((q.light?.active || 0) + (q.light?.queued || 0) + (q.heavy?.active || 0) + (q.heavy?.queued || 0) +
+        (workers.running || 0) + (workers.waiting || 0)) > 0;
+    } catch { return false; }
+  },
   isSystemJid,
   onMessage: (sock, msg) => handler.handleMessage(sock, msg),
   onOpen: (sock) => {
@@ -260,54 +389,31 @@ async function startService() {
     // Say "ready" once per account; later reconnects are routine and stay quiet.
     const who = String(sock?.__accountNumber || sock?.__sessionId || 'primary');
     if (!globalThis.__waOpened) globalThis.__waOpened = new Set();
-    if (!globalThis.__waOpened.has(who)) { globalThis.__waOpened.add(who); console.log('WhatsApp connection is ready.'); }
+    if (!globalThis.__waOpened.has(who)) {
+      globalThis.__waOpened.add(who);
+      while (globalThis.__waOpened.size > 64) globalThis.__waOpened.delete(globalThis.__waOpened.values().next().value);
+      console.log('WhatsApp connection is ready.');
+    }
     else require('./lib/logger')('sessions').debug('WhatsApp reconnected.');
   },
-  onRevoked: (slot, generation) => { void backup.revoke(slot, generation); },
-  onClaimBound: (dir) => backup.schedule(dir),
-  onStatusChange: () => { try { require('./gateway/dashboard/sync').triggerImmediateSync(); } catch { /* ignore */ } },
+  onEvent: onSessionEvent,
   onQr: (qr) => { console.log('Scan this QR code with WhatsApp:'); qrcode.generate(qr, { small: true }); },
-  // A code requested from the dashboard is never printed to the server logs.
+  // Only the owner's first login prints a code here. Codes for numbers added
+  // with .pair are sent to the owner's chat instead.
   onConsoleCode: (code) => {
     console.log(`Linking code: ${code}`);
     console.log('WhatsApp → Linked devices → Link a device → Link with phone number instead.');
   },
 });
 
-// ── Dashboard outbound HTTPS sync ───────────────────────────────────────────
-// Set DASHBOARD_URL + BOT_SYNC_TOKEN on the service. The bot pushes live
-// heartbeats, pulls versioned whitelist deltas, and picks up pairing requests.
-// Nothing listens for the dashboard: there is no inbound admin API or port.
+activeSessions = sessions;
+const accountSockets = require('./lib/accountSockets');
+accountSockets.setHealthSource(() => sessions.health());
+accountSockets.setHealer((options) => sessions.heal(options));
+accountSockets.setLinker({ pair: (number) => sessions.requestPair(number), remove: (number) => sessions.removeAccount(number) });
+accountSockets.setRecoveryProvider((target) => sessions.recoveryString(target));
 const { startSessionServices } = require('./gateway/sessions/startup');
-const bridge = await startSessionServices(sessions, async function startDashboardBridge() {
-  let sync;
-  try {
-  const admin = config.admin || {};
-  const { startDashboardSync } = require('./gateway/dashboard/sync');
-
-  sync = startDashboardSync({
-    dashboardUrl: admin.dashboardUrl,
-    token: admin.syncToken,
-    intervalMs: admin.syncIntervalMs,
-    getStatus: () => sessions.status(),
-    getBackupStatus: () => backup.status(),
-    requestPairing: (number) => sessions.requestPair(number),
-    unlinkAccount: (number, sessionId) => sessions.unlinkAccount(number, sessionId),
-    onWhitelistChanged: () => sessions.refreshPermissions(),
-    onPermissionsReady: () => { if (!permissionsSynced) { permissionsSynced = true; sessions.refreshPermissions(); } },
-  });
-
-  if (sync.enabled) {
-    console.log('Dashboard outbound sync active.');
-  } else {
-    console.log('Dashboard sync is off (set DASHBOARD_URL + BOT_SYNC_TOKEN to connect).');
-  }
-  } catch (error) {
-    sync?.stop();
-    throw error;
-  }
-  return { sync };
-}, () => backup.stop());
+await startSessionServices(sessions);
 
 try { require('./lib/logger').banner([
   'WhatsApp Service',
@@ -315,69 +421,75 @@ try { require('./lib/logger').banner([
   `node     ${process.version}`,
 ]); } catch (error) { console.warn('Startup banner warning:', error.message); }
 
-// Report the optional local engine without installing or repairing it at boot.
+// Report the optional local media tools without installing or repairing them at boot.
 (() => {
   try {
-  const YT = require('./lib/youtube/youtubedl');
   const ffmpeg = require('./lib/ffmpeg');
   const nm3u8dl = require('./lib/nm3u8dl');
   const mediaLog = require('./lib/logger')('media');
   if (!ffmpeg.works()) mediaLog.warn('ffmpeg unavailable; some media conversions will not work.');
   else mediaLog.debug(`ffmpeg ${ffmpeg.version() || 'ready'}`);
-  YT.healthCheck().then((cmd) => {
-    mediaLog.debug(cmd ? `yt-dlp ${YT.version() || 'ready'}` : 'optional yt-dlp unavailable');
-  }).catch(() => {});
   nm3u8dl.ensureInstalled().then((bin) => {
     mediaLog.debug(bin ? `N_m3u8DL-RE ${nm3u8dl.version() || 'ready'}` : 'N_m3u8DL-RE unavailable; using HLS fallback');
   }).catch(() => {});
   } catch (error) { console.warn('Media helper startup warning:', error.message); }
 })();
 
-return { sessions, backup, ...bridge };
+return { sessions };
 }
 
 const { createServiceLifecycle, stopSessionServices } = require('./gateway/sessions/startup');
 const lifecycle = createServiceLifecycle({
   start: startService,
   stop: stopSessionServices,
-  onError: (err) => console.error('Session recovery/startup unavailable; local files were preserved. Check the backup key, dashboard and durable storage.', err?.message || err),
+  onError: (err) => console.error('WhatsApp service startup failed; local session files were preserved. Check the storage and the logs above.', err?.message || err),
 });
 
 // This is a long-running service even when all sockets are disconnected and
-// maintenance timers are unref'd. Stay available for dashboard pairing and
-// retries until an explicit shutdown.
+// maintenance timers are unref'd. Stay available for retries until an explicit shutdown.
 const serviceLifetime = setInterval(() => {}, 24 * 60 * 60 * 1000);
 
-// Give accepted credential writes and encrypted backups a chance to finish on a
-// normal panel stop. A hard kill or the timeout can still interrupt the backup;
-// the local session files are never deleted.
+// Give accepted credential writes a chance to finish on a normal panel stop.
+// The local session files are never deleted.
 let shutdownRequested = false;
-function shutdown(signal) {
+let shutdownExitCode = 0;
+function shutdown(signal, exitCode = 0) {
+  shutdownExitCode = Math.max(shutdownExitCode, Number(exitCode) || 0);
   if (shutdownRequested) return;
   shutdownRequested = true;
   console.log(`Stopping WhatsApp service (${signal}).`);
   stopCleanup();
   stopDiskGuard();
+  try { keepAliveServer?.close(); } catch { /* non-fatal */ }
+  try { memoryWatchdog?.stop(); } catch { /* non-fatal */ }
+  try { require('./lib/workers/pool').stopAll(); } catch { /* no workers */ }
   let finished = false;
   let timer;
-  const finish = (timedOut = false) => {
+  const finish = async (timedOut = false) => {
     if (finished) return;
     finished = true;
     if (timer) clearTimeout(timer);
     clearInterval(serviceLifetime);
-    if (timedOut) console.warn('Shutdown timed out; encrypted recovery may not have the latest changes. Local files were preserved.');
+    if (timedOut) console.warn('Shutdown timed out. Local files were preserved.');
+    try { require('./lib/sqlite').stopBackupScheduler(); } catch { /* non-fatal */ }
+    // Sockets have already been retired by lifecycle.shutdown(). Bound the
+    // final worker-thread snapshot so clean shutdown never hangs indefinitely.
+    try {
+      const result = await require('./lib/sqlite').flushBackup({ timeoutMs: 5000 });
+      if (!result.ok && result.reason !== 'no-database') console.warn(`Final database backup failed: ${result.reason}`);
+    } catch { /* non-fatal */ }
     try { require('./lib/telemetry').flushNow(); } catch { /* non-fatal */ }
-    try { require('./lib/dbBackup').snapshot('shutdown'); } catch { /* non-fatal */ }
-    process.exit(0);
+    releaseInstanceLock();
+    process.exit(shutdownExitCode);
   };
-  timer = setTimeout(() => finish(true), 20_000);
+  timer = setTimeout(() => { void finish(true); }, 20_000);
   void lifecycle.shutdown().catch((err) => {
     console.warn('WhatsApp shutdown was incomplete.');
     // Normal Baileys noise filtering may suppress an entire error merely because
     // it mentions a closing session. Bypass that filter only for sanitized,
     // component-labelled shutdown diagnostics; never print raw session data.
     const failures = err instanceof AggregateError && Array.isArray(err.errors) ? err.errors : [err];
-    const labels = new Set(['Dashboard sync shutdown failed', 'Dashboard API shutdown failed', 'WhatsApp sessions shutdown failed', 'Session backup shutdown failed']);
+    const labels = new Set(['WhatsApp sessions shutdown failed']);
     for (const failure of failures) {
       const detail = safeText(failure);
       const lower = detail.toLowerCase();
@@ -391,48 +503,23 @@ function shutdown(signal) {
       const reason = lower.includes('closing open session') ? 'closing open session; ' : lower.includes('closing session') ? 'closing session; ' : '';
       originalConsoleWarn.call(console, 'Shutdown detail:', `${label}; ${reason}sensitive session details omitted.`);
     }
-  }).finally(() => finish());
+  }).finally(() => { void finish(); });
 }
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 void lifecycle.start();
-require('./lib/dbBackup').start(); // rotating backups of database/*.json
-// Handle process termination
-process.on('uncaughtException', (err) => {
-  // Handle ENOSPC errors gracefully without crashing
-  if (err?.code === 'ENOSPC' || err?.errno === -28 || err?.message?.includes('no space left on device')) {
-    console.error('⚠️ ENOSPC Error: No space left on device. Attempting cleanup...');
-    if (cleanupSafe) {
-      const { cleanupOldFiles } = require('./lib/cleanup');
-      cleanupOldFiles();
-      console.warn('⚠️ Cleanup completed. The service may need more disk space.');
-    } else {
-      console.warn('Automatic cleanup remains disabled to protect pending downloads.');
-    }
-    return; // Don't crash, just log and continue
-  }
-  console.error('Uncaught Exception:', err);
-});
-process.on('unhandledRejection', (err) => {
-  // Handle ENOSPC errors gracefully
-  if (err?.code === 'ENOSPC' || err?.errno === -28 || err?.message?.includes('no space left on device')) {
-    console.warn('⚠️ ENOSPC Error in promise: No space left on device. Attempting cleanup...');
-    if (cleanupSafe) {
-      const { cleanupOldFiles } = require('./lib/cleanup');
-      cleanupOldFiles();
-      console.warn('⚠️ Cleanup completed. The service may need more disk space.');
-    } else {
-      console.warn('Automatic cleanup remains disabled to protect pending downloads.');
-    }
-    return; // Don't crash, just log and continue
-  }
-
-  // Don't spam console with rate limit errors
-  if (err?.message?.includes('rate-overlimit')) {
-    console.warn('⚠️ Rate limit reached. Please slow down your requests.');
-    return;
-  }
-  console.error('Unhandled Rejection:', err);
-});
+// Fatal process errors leave Node in an undefined state. Flush orderly state and
+// exit so the panel supervisor can restart a clean process; never continue after
+// swallowing an uncaught exception or unhandled rejection.
+let fatalShutdownStarted = false;
+function fatalShutdown(label, error) {
+  const detail = safeText(error);
+  originalConsoleError.call(console, `${label}:`, detail.slice(0, 2000));
+  if (fatalShutdownStarted) return;
+  fatalShutdownStarted = true;
+  shutdown(label, 1);
+}
+process.on('uncaughtException', (err) => fatalShutdown('Uncaught exception', err));
+process.on('unhandledRejection', (err) => fatalShutdown('Unhandled rejection', err));
 
 module.exports = {};

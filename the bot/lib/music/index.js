@@ -22,12 +22,13 @@ const soundcloud = require('./soundcloud');
 const youtubeMusic = require('./youtubeMusic');
 const lyrics = require('./lyrics');
 const embeds = require('./embeds');
-const YT = require('../youtube/youtubedl');
+const { extractUrl } = require('../publicMediaDownload');
+const { canonicalYouTubeUrl } = require('../downloads/xjx');
 const youtubeSearch = require('../youtube/search');
 
 const { clean, makeTrack, makeResult, dedupeKey, relevance } = model;
 
-const rawUrl = (text) => YT.extractUrl(String(text || '').trim()) || String(text || '').trim();
+const rawUrl = (text) => extractUrl(String(text || '').trim()) || String(text || '').trim();
 
 /** A link from one of the supported music services (not a plain YouTube link). */
 function isMusicLink(text) {
@@ -58,7 +59,8 @@ function normalizeDirectUrl(text) {
     // something yt-dlp can download, so reject them with a clear error.
     return youtubeMusic.normalize(raw);
   }
-  if (YT.isYouTubeUrl(raw) || YT.isYouTubeUrl(`https://${raw}`)) return YT.normalizeYouTubeUrl(raw);
+  const ytUrl = canonicalYouTubeUrl(raw) || canonicalYouTubeUrl(`https://${raw}`);
+  if (ytUrl) return ytUrl;
   if (soundcloud.isSoundCloudUrl(raw)) return soundcloud.parseUrl(raw);
   return null;
 }
@@ -191,18 +193,8 @@ async function findUpload(track, { video = false, exclude = [] } = {}) {
 
   try {
     const rows = await youtubeSearch.searchYouTube(query, { limit });
-    const hit = pickBest(rows, track.durationMs, { video, exclude });
-    if (hit) return hit;
-  } catch { /* fall through to yt-dlp */ }
-
-  for (const prefix of ['ytsearch', 'scsearch']) {
-    try {
-      const rows = await YT.searchVideos(query, { limit, timeout: 60000, prefix });
-      const hit = pickBest(rows, track.durationMs, { video, exclude });
-      if (hit) return hit;
-    } catch { /* try the next search backend */ }
-  }
-  return null;
+    return pickBest(rows, track.durationMs, { video, exclude });
+  } catch { return null; }
 }
 
 module.exports = {

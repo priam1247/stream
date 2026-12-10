@@ -9,7 +9,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { writeJsonAtomic, readJsonSafe } = require('./jsonStore');
+const { writeJsonAtomic, readJsonSafe, documentExists } = require('./jsonStore');
 
 const DB_PATH = path.join(__dirname, '..', 'database');
 const BOT_STATE_DB = path.join(DB_PATH, 'botstate.json');
@@ -20,7 +20,7 @@ if (!fs.existsSync(DB_PATH)) fs.mkdirSync(DB_PATH, { recursive: true });
 const isPlainObject = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 
 const initDB = (filePath, defaultData = {}) => {
-  if (!fs.existsSync(filePath) && !fs.existsSync(`${filePath}.bak`)) {
+  if (!documentExists(filePath)) {
     writeJsonAtomic(filePath, defaultData);
   }
 };
@@ -122,7 +122,6 @@ const logPapersSent = (chatId, fileIds, now = Date.now()) => {
   return writeDB(PAPER_LOG_DB, log);
 };
 
-const logPaperSent = (chatId, fileId) => logPapersSent(chatId, [fileId]);
 
 /** When this paper was last sent to this chat, if that was within the window. */
 const paperSentAt = (chatId, fileId, days = PAPER_DEDUPE_DAYS, now = Date.now()) => {
@@ -134,17 +133,16 @@ const paperSentAt = (chatId, fileId, days = PAPER_DEDUPE_DAYS, now = Date.now())
   }
 };
 
-const wasPaperSentRecently = (chatId, fileId, days = PAPER_DEDUPE_DAYS) => paperSentAt(chatId, fileId, days) !== null;
 
 // ─── Exports ──────────────────────────────────────────────────────────────────
 
 module.exports = {
   getBotState,
   setBotState,
-  logPaperSent,
+  
   logPapersSent,
   paperSentAt,
   paperChatKey,
-  wasPaperSentRecently,
+  
   PAPER_DEDUPE_DAYS,
 };

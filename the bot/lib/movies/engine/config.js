@@ -85,7 +85,7 @@ const cfg = {
   // direct torrents use the base value. This is NOT WhatsApp's send limit:
   // anything over maxSendMB is delivered as a Drime link by the bot adapters.
   maxDownloadMB: num(process.env.MAX_DOWNLOAD_MB, 2000),
-  downloadCapFactor: 1.2, // shared by verification and HTTP/HLS downloads
+  downloadCapFactor: 1, // exact cap: nothing larger than the limit is ever downloaded
   minFreeMB: num(process.env.MIN_FREE_MB, 800),
   diskSizeMultiplier: num(process.env.MOVIE_DISK_SIZE_MULTIPLIER, 2),
   diskOverheadMB: num(process.env.MOVIE_DISK_OVERHEAD_MB, 500),
@@ -105,11 +105,13 @@ const cfg = {
   minSeedsOld: num(process.env.MIN_SEEDS_OLD, 0),
   oldYearThreshold: num(process.env.OLD_YEAR_THRESHOLD, 8),
   preferCodec: process.env.PREFER_CODEC || 'x265',
-  // Preferred sources: MovieBox has proven to be the one that actually serves
-  // playable files, so its candidates win every tie inside a tier. A provider
-  // that is down or has no match simply drops out and the rest stay as
+  // Preferred sources: MovieBox is always #1 first-in-line for both movies
+  // and series. A provider that is down or has no match drops out cleanly to
   // fallbacks — nothing is disabled.
-  preferProviders: list(process.env.PREFER_PROVIDERS, ['moviebox']),
+  preferProviders: (() => {
+    const configured = list(process.env.PREFER_PROVIDERS, ['moviebox']);
+    return ['moviebox', ...configured.filter((p) => String(p).toLowerCase() !== 'moviebox')];
+  })(),
   audioPref: list(process.env.AUDIO_PREF, ['en', 'dual', 'multi']),
   qualities: [480, 720, 1080, 2160],
   sizeWindow: {                       // rejects CAMs and bloated remuxes

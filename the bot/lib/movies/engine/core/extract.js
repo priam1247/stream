@@ -85,9 +85,3 @@ export function sniffUrls(src, { exts = ['.m3u8', '.mpd', '.mp4', '.mkv'] } = {}
 }
 
 // meta refresh / location redirects
-export function sniffRedirect(html) {
-  const m1 = /<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["']?\d+;\s*url=("?)([^"'>\s]+)\1/i.exec(html);
-  if (m1) return m1[2];
-  const m2 = /(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']/i.exec(html);
-  return m2 ? m2[1] : null;
-}

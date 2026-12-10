@@ -18,6 +18,20 @@ process.env.PREFIX = '.';
 
 const social = require(path.join(ROOT, 'commands/social/socialMedia'));
 const { createSocialMedia } = social;
+const { withStagedMedia } = require(path.join(ROOT, 'lib/downloads/stage'));
+// Real stage → send → delete lifecycle; only the network download is faked.
+const diskStage = (log = []) => (urls, options, send) => withStagedMedia(urls, {
+  ...options,
+  fetchFile: async (url, dest) => {
+    log.push(url);
+    fs.writeFileSync(dest, Buffer.alloc(20000, 1));
+    return { file: dest, bytes: 20000 };
+  },
+}, send);
+const tempFiles = () => {
+  const dir = path.join(TMP, 'temp');
+  return fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => /^(song|ytv|dl)_/.test(name)) : [];
+};
 const sampleFacebook = 'https://www.facebook.com/share/r/fixture/';
 const sampleInstagram = 'https://www.instagram.com/reel/fixture/';
 
@@ -70,16 +84,25 @@ test('Instagram: ddinstagram links are rewritten, and unsafe or private media UR
 test('downloadAndSend reacts, sends every item, and reports a failure honestly', async () => {
   const sock = fakeSock();
   const msg = { key: { remoteJid: 'chat@s.whatsapp.net', id: 'm1' } };
+  const fetched = [];
   const ok = createSocialMedia({
     gronka: gk(() => ({ lane: 'r2', files: [
       { url: 'https://cdn.gronka.dev/a.jpg', filename: 'a.jpg', type: 'image' },
       { url: 'https://cdn.gronka.dev/b.mp4', filename: 'b.mp4', type: 'video' },
     ] })),
+    stage: diskStage(fetched),
     logger: { warn() {} },
   });
   const result = await ok.downloadAndSend(sock, msg, { from: msg.key.remoteJid }, { platform: 'instagram', url: sampleInstagram });
   assert.equal(result.count, 2);
   assert.ok(sock.sent.some((x) => x.body.image) && sock.sent.some((x) => x.body.video));
+  // every file was downloaded to disk first, sent from disk, then deleted
+  assert.deepEqual(fetched, ['https://cdn.gronka.dev/a.jpg', 'https://cdn.gronka.dev/b.mp4']);
+  for (const { body } of sock.sent) {
+    const file = (body.image || body.video || {}).url;
+    if (file) { assert.doesNotMatch(file, /^https?:/); assert.equal(fs.existsSync(file), false, 'sent file is deleted'); }
+  }
+  assert.deepEqual(tempFiles(), []);
   assert.ok(sock.sent.some((x) => x.body.react?.text === '✅'));
 
   const failing = createSocialMedia({ gronka: gk(() => { throw Object.assign(new Error('x'), { code: 'CONTENT_GONE', userMessage: 'That post was deleted.' }); }), logger: { warn() {} } });
@@ -89,6 +112,21 @@ test('downloadAndSend reacts, sends every item, and reports a failure honestly',
   assert.equal(sock2.sent.some((x) => x.body.video || x.body.image), false);
 });
 
+test('.fb / .tiktok: the video is staged on disk, sent, deleted; a refused send still cleans up', async () => {
+  const msg = { key: { remoteJid: 'chat@s.whatsapp.net', id: 'm-fb' } };
+  const client = createSocialMedia({ gronka: gk(() => fbResult), stage: diskStage(), logger: { warn() {} } });
+  const seen = [];
+  const sock = { async sendMessage(_chat, body) { if (body.video) seen.push(fs.existsSync(body.video.url)); return {}; } };
+  await client.downloadAndSend(sock, msg, { from: msg.key.remoteJid }, { platform: 'facebook', url: sampleFacebook });
+  await client.downloadAndSend(sock, msg, { from: msg.key.remoteJid }, { platform: 'tiktok', url: 'https://www.tiktok.com/@u/video/1' });
+  assert.deepEqual(seen, [true, true]);
+  assert.deepEqual(tempFiles(), []);
+
+  const refusing = { async sendMessage(_chat, body) { if (body.video) throw new Error('refused'); return {}; } };
+  await assert.rejects(client.downloadAndSend(refusing, msg, { from: msg.key.remoteJid }, { platform: 'facebook', url: sampleFacebook }), (e) => e.code === 'SEND_FAILED');
+  assert.deepEqual(tempFiles(), []);
+});
+
 test('without GRONKA_API_KEY Facebook and Instagram say so instead of trying anything else', async () => {
   const client = createSocialMedia({ gronka: { enabled: false, async download() { throw new Error('must not be called'); } }, logger: { warn() {} } });
   await assert.rejects(client.resolveFacebook(sampleFacebook), (e) => e.code === 'NOT_CONFIGURED' && /GRONKA_API_KEY/.test(e.userMessage));
@@ -96,7 +134,7 @@ test('without GRONKA_API_KEY Facebook and Instagram say so instead of trying any
   assert.match(social.friendlyError({ code: 'BAD_LINK' }, 'facebook'), /Facebook/);
 });
 
-test('shortcuts route .fb and .ig through social resolvers, not yt-dlp/Cobalt', async () => {
+test('shortcuts route .tiktok, .fb and .ig through the Gronka social resolvers', async () => {
   const calls = [];
   const previous = social.downloadAndSend;
   social.downloadAndSend = async (_sock, _msg, _extra, options) => {
@@ -110,12 +148,13 @@ test('shortcuts route .fb and .ig through social resolvers, not yt-dlp/Cobalt', 
     const extra = { from: msg.key.remoteJid };
     const sock = { async sendMessage() { return {}; } };
 
-    await find('fb').execute(sock, msg, [sampleFacebook, '480'], extra);
+    await find('fb').execute(sock, msg, [sampleFacebook], extra);
     await find('ig').execute(sock, msg, [sampleInstagram], extra);
-    assert.deepEqual(calls.map(({ platform }) => platform), ['facebook', 'instagram']);
+    await find('tt').execute(sock, msg, ['https://www.tiktok.com/@user/video/123'], extra);
+    assert.deepEqual(calls.map(({ platform }) => platform), ['facebook', 'instagram', 'tiktok']);
     assert.equal(calls[0].url, sampleFacebook);
-    assert.equal(calls[0].quality, 480);
     assert.equal(calls[1].url, sampleInstagram);
+    assert.equal(calls[2].url, 'https://www.tiktok.com/@user/video/123');
   } finally {
     social.downloadAndSend = previous;
   }
@@ -142,8 +181,8 @@ test('Facebook and Instagram use Gronka only, and a Gronka failure is reported a
   assert.equal(fb.url, 'https://dl.gronka.dev/f/fb');
   assert.equal(fb.kind, 'video');
   const ig = await client.resolveInstagram(sampleInstagram);
-  assert.deepEqual(ig.map((i) => i.kind), ['image', 'video', 'image']);
-  assert.equal(ig[2].mimeType, 'image/png');
+  assert.deepEqual(ig.map((i) => i.kind), ['image', 'video', 'file']);
+  assert.equal(ig[2].mimeType, 'application/octet-stream');
   assert.deepEqual(touched, [], 'no other provider may be contacted');
 
   const broken = { enabled: true, async download() { throw Object.assign(new Error('x'), { code: 'CONTENT_GONE', userMessage: 'That post was deleted.' }); } };

@@ -10,7 +10,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const axios = require('axios');
+const { downloadPublicFile } = require('./publicMediaDownload');
 const { pipeline } = require('stream/promises');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
@@ -101,93 +101,17 @@ async function downloadToFile(url, dest, {
   onProgress,
   signal,
 } = {}) {
-  const res = await axios.get(url, {
-    responseType: 'stream',
-    timeout,
+  const result = await downloadPublicFile(url, dest, {
+    maxBytes,
+    timeoutMs: timeout,
+    headers,
+    onProgress,
     signal,
-    maxRedirects: 5,
-    // The streamed meter below applies the limit and provides a stable error
-    // code; Axios's stream wrapper otherwise rejects with ERR_BAD_RESPONSE.
-    maxContentLength: Infinity,
-    maxBodyLength: Infinity,
-    headers: { 'User-Agent': UA, Accept: '*/*', 'Accept-Encoding': 'identity', ...headers },
-    validateStatus: () => true, // handled below so the message stays readable
   });
-
-  if (res.status >= 400) {
-    try { res.data.destroy(); } catch { /* ignore */ }
-    const err = new Error(`media source answered HTTP ${res.status}`);
-    err.code = 'HTTP_ERROR';
-    throw err;
-  }
-
-  const contentType = String(res.headers['content-type'] || '');
-  if (contentType.includes('text/') || contentType.includes('json')) {
-    res.data.destroy();
-    const err = new Error('media source returned a web page instead of a file');
-    err.code = 'BAD_SOURCE';
-    throw err;
-  }
-
-  let bytes = 0;
-  const expected = Number(res.headers['content-length']) || 0;
-  if (expected && expected > maxBytes) {
-    res.data.destroy();
-    const err = new Error('file is larger than the size limit');
-    err.code = 'TOO_BIG';
-    throw err;
-  }
-
-  res.data.on('data', (chunk) => {
-    bytes += chunk.length;
-    if (bytes > maxBytes) {
-      res.data.destroy(Object.assign(new Error('file is larger than the size limit'), { code: 'TOO_BIG' }));
-      return;
-    }
-    if (onProgress && expected) {
-      try { onProgress({ percent: Math.min(99, Math.round((bytes / expected) * 100)), downloaded: bytes, total: expected }); } catch { /* ignore */ }
-    }
-  });
-
-  try {
-    await pipeline(res.data, fs.createWriteStream(dest), { signal });
-  } catch (err) {
-    try { fs.rmSync(dest, { force: true }); } catch { /* ignore */ }
-    throw err;
-  }
-
-  if (bytes < 10 * 1024) {
-    try { fs.rmSync(dest, { force: true }); } catch { /* ignore */ }
-    const err = new Error('the downloaded file is too small to be media');
-    err.code = 'BAD_SOURCE';
-    throw err;
-  }
-
-  return { file: dest, bytes, contentType, sniff: sniff(headOf(dest)) };
+  return { ...result, sniff: sniff(headOf(dest)) };
 }
 
 /** Convert any audio file to mp3 (returns null when ffmpeg cannot do it). */
-async function audioToMp3(input, output = path.join(getTempDir(), `mp3_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.mp3`)) {
-  if (!getFfmpeg.works()) return null;
-  try {
-    // Highest MP3 quality LAME can produce: VBR V0 (~245–320 kbps), keeping
-    // the source sample rate instead of resampling down to 44.1 kHz.
-    await execFileAsync(getFfmpeg(), [
-      '-y', '-hide_banner', '-loglevel', 'error',
-      '-i', input, '-vn', '-ac', '2',
-      '-codec:a', 'libmp3lame', '-q:a', '0', '-compression_level', '0',
-      '-f', 'mp3', output,
-    ], { timeout: 20 * 60 * 1000, maxBuffer: 4 * 1024 * 1024 });
-
-    if (fs.existsSync(output) && fs.statSync(output).size > 1024) return output;
-    deleteTempFile(output);
-    return null;
-  } catch (e) {
-    console.warn('[media] mp3 conversion failed:', String(e.stderr || e.message).trim().split('\n').pop());
-    deleteTempFile(output);
-    return null;
-  }
-}
 
 /**
  * Write ID3v2.3 tags (title/artist/album) into an MP3.
@@ -459,4 +383,4 @@ const safeName = (s, fallback = 'media') => {
   return clean || fallback;
 };
 
-module.exports = { downloadToFile, sniff, sniffFile, headOf, audioToMp3, tagMp3, readId3, probeMedia, hasFastStartMp4, ensureWhatsAppMp4, safeName, fmtMB, UA };
+module.exports = { downloadToFile, sniff, sniffFile, headOf, tagMp3, readId3, probeMedia, hasFastStartMp4, ensureWhatsAppMp4, safeName, fmtMB, UA };

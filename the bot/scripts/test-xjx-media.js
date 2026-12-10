@@ -23,6 +23,26 @@ const sample = 'https://youtu.be/dQw4w9WgXcQ';
 const canonical = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
 const fromBot = (name) => require(path.join(ROOT, name));
 
+// Real stage → send → delete lifecycle (temp file, disk reservation, cleanup);
+// only the network download is faked. `log` records every URL that was fetched.
+const { withStagedMedia } = fromBot('lib/downloads/stage');
+const diskStage = (log = []) => (urls, options, send) => withStagedMedia(urls, {
+  ...options,
+  fetchFile: async (url, dest) => {
+    log.push(url);
+    const bytes = Buffer.alloc(20000, 1);
+    if (dest.endsWith('.mp3')) bytes.write('ID3', 0, 'ascii');
+    else if (dest.endsWith('.mp4')) { bytes.write('ftyp', 4, 'ascii'); bytes.write('avc1', 8, 'ascii'); }
+    fs.writeFileSync(dest, bytes);
+    return { file: dest, bytes: bytes.length };
+  },
+}, send);
+const tempFiles = () => {
+  const dir = path.join(TMP, 'temp');
+  return fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => /^(song|ytv|dl)_/.test(name)) : [];
+};
+const localMedia = (body) => (body.document || body.video || body.audio || body.image || {}).url;
+
 test.after(() => fs.rmSync(TMP, { recursive: true, force: true }));
 
 test('search input selects the first YouTube result, as XJX does', async () => {
@@ -55,13 +75,20 @@ const VIDEO_URL = 'https://cdn.gronka.dev/video.mp4';
 test('.song asks Gronka for audio and sends one artist-titled MP3 document', async () => {
   const asked = [];
   const gronka = gk((url, options) => { asked.push({ url, options }); return { lane: 'worker', files: [{ url: SONG_URL, filename: 'Provider title.audio.mp3', kind: 'audio' }] }; });
+  const fetched = [];
   const client = media.createXjxMedia({
     gronka,
+    stage: diskStage(fetched),
     search: fakeSearch({ title: 'Joji - Sanctuary (Official Video)', author: { name: 'Joji - Topic' } }),
     settings: {}, logger: { warn() {} },
   });
   const bodies = [];
-  const sock = { async sendMessage(_chat, body) { bodies.push(body); return { key: { id: 'sent' } }; } };
+  const existedWhenSent = [];
+  const sock = { async sendMessage(_chat, body) {
+    bodies.push(body);
+    if (localMedia(body)) existedWhenSent.push(fs.existsSync(localMedia(body)));
+    return { key: { id: 'sent' } };
+  } };
   const msg = { key: { remoteJid: 'chat@s.whatsapp.net', id: 'm-song' } };
   const result = await client.downloadSongCommand(sock, msg, { from: msg.key.remoteJid }, sample);
   assert.equal(result.via, 'Gronka');
@@ -71,7 +98,12 @@ test('.song asks Gronka for audio and sends one artist-titled MP3 document', asy
   assert.equal(asked[0].options.mode, 'audio');
   const mediaBodies = bodies.filter((body) => body.audio || body.document);
   assert.equal(mediaBodies.length, 1);
-  assert.equal(mediaBodies[0].document.url, SONG_URL);
+  // downloaded from Gronka to disk, sent from the LOCAL file, then deleted
+  assert.deepEqual(fetched, [SONG_URL]);
+  assert.notEqual(mediaBodies[0].document.url, SONG_URL);
+  assert.deepEqual(existedWhenSent, [true]);
+  assert.equal(fs.existsSync(mediaBodies[0].document.url), false, 'song file is deleted after the send');
+  assert.deepEqual(tempFiles(), []);
   assert.equal(mediaBodies[0].fileName, 'Joji - Sanctuary.mp3');
   assert.match(mediaBodies[0].caption, /Joji - Sanctuary/);
   assert.equal(bodies.some((body) => body.text), false);
@@ -80,7 +112,8 @@ test('.song asks Gronka for audio and sends one artist-titled MP3 document', asy
 test('.video sends the Gronka video and falls back to a document if the video send is refused', async () => {
   const asked = [];
   const gronka = gk((url, options) => { asked.push(options); return { lane: 'r2', files: [{ url: VIDEO_URL, filename: 'clip.mp4', type: 'video' }] }; });
-  const client = media.createXjxMedia({ gronka, search: fakeSearch(), settings: {}, logger: { warn() {} } });
+  const fetched = [];
+  const client = media.createXjxMedia({ gronka, stage: diskStage(fetched), search: fakeSearch(), settings: {}, logger: { warn() {} } });
   const bodies = [];
   const sock = { async sendMessage(_chat, body) {
     bodies.push(body);
@@ -93,8 +126,40 @@ test('.video sends the Gronka video and falls back to a document if the video se
   assert.equal(asked[0].mode, 'auto');
   const mediaBodies = bodies.filter((body) => body.video || body.document);
   assert.deepEqual(mediaBodies.map((body) => body.video ? 'video' : 'document'), ['video', 'document']);
-  assert.equal(mediaBodies[0].video.url, VIDEO_URL);
-  assert.equal(mediaBodies[1].document.url, VIDEO_URL);
+  // one download; the video attempt and the document fallback use the same local file
+  assert.deepEqual(fetched, [VIDEO_URL]);
+  assert.equal(mediaBodies[0].video.url, mediaBodies[1].document.url);
+  assert.notEqual(mediaBodies[0].video.url, VIDEO_URL);
+  assert.equal(fs.existsSync(mediaBodies[1].document.url), false, 'video file is deleted after the send');
+  assert.deepEqual(tempFiles(), []);
+});
+
+test('.song and .video delete the file even when WhatsApp refuses every send', async () => {
+  const client = media.createXjxMedia({
+    gronka: gk({ lane: 'r2', files: [{ url: VIDEO_URL, filename: 'clip.mp4', type: 'video' }] }),
+    stage: diskStage(), search: fakeSearch(), settings: {}, logger: { warn() {} },
+  });
+  const sock = { async sendMessage(_chat, body) { if (body.video || body.document) throw new Error('upload failed'); return {}; } };
+  const msg = { key: { remoteJid: 'chat@s.whatsapp.net', id: 'm-fail' } };
+  await assert.rejects(client.downloadVideoCommand(sock, msg, { from: msg.key.remoteJid }, sample), /upload failed/);
+  assert.deepEqual(tempFiles(), []);
+});
+
+test('.video reports a clear reason and sends nothing when the download itself fails', async () => {
+  const sent = [];
+  const failing = (urls, options, send) => withStagedMedia(urls, {
+    ...options,
+    fetchFile: async () => { throw Object.assign(new Error('too big'), { code: 'TOO_BIG' }); },
+  }, send);
+  const client = media.createXjxMedia({
+    gronka: gk({ lane: 'r2', files: [{ url: VIDEO_URL, filename: 'clip.mp4', type: 'video' }] }),
+    stage: failing, search: fakeSearch(), settings: {}, logger: { warn() {} },
+  });
+  const sock = { async sendMessage(_chat, body) { sent.push(body); return {}; } };
+  const msg = { key: { remoteJid: 'chat@s.whatsapp.net', id: 'm-big' } };
+  await assert.rejects(client.downloadVideoCommand(sock, msg, { from: msg.key.remoteJid }, sample), (e) => e.code === 'TOO_BIG' && /larger than/.test(e.userMessage));
+  assert.equal(sent.some((body) => body.video || body.document), false);
+  assert.deepEqual(tempFiles(), []);
 });
 
 test('without GRONKA_API_KEY .song and .video say so instead of trying anything else', async () => {

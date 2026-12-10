@@ -8,6 +8,7 @@
 //   • the sample-size floor is configurable (a 45 MB 480p episode is not a sample)
 //   • per-candidate Referer/Cookie headers are honoured
 import fs from 'node:fs';
+import { fetchManifest } from './safeManifest.js';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -16,6 +17,9 @@ import { which } from '../utils/disk.js';
 import { readPlaylist } from '../utils/httpBody.js';
 import { metrics } from './metrics.js';
 import { emit, EVENTS } from './events.js';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const { publicFetch } = require('../../../publicFetch');
 
 const exec = (bin, args, ms = 20000) => new Promise((res, rej) => {
   const p = execFile(bin, args, { timeout: ms, maxBuffer: 1 << 22 }, (e, o) => e ? rej(e) : res(o));
@@ -64,7 +68,7 @@ async function readPrefix(res, maxBytes) {
 async function sizeOf(url, headers) {
   const h = { 'user-agent': ua(), ...headers };
   try {
-    const head = await fetch(url, { method: 'HEAD', headers: h, signal: tmo(config.verifyTimeoutMs), redirect: 'follow' });
+    const head = await publicFetch(url, { method: 'HEAD', headers: h, signal: tmo(config.verifyTimeoutMs), redirect: 'follow' });
     if (head.ok) {
       const len = Number(head.headers.get('content-length') || 0);
       if (len) return { sizeMB: len / 1048576, ok: true, type: head.headers.get('content-type') || '' };
@@ -72,7 +76,7 @@ async function sizeOf(url, headers) {
   } catch { /* fall through to range GET */ }
 
   try {
-    const res = await fetch(url, {
+    const res = await publicFetch(url, {
       headers: { ...h, range: 'bytes=0-0' },
       signal: tmo(config.verifyTimeoutMs), redirect: 'follow'
     });
@@ -94,7 +98,7 @@ export async function probeRange(url, bytes = config.verifyBytes, headers = {}) 
   if (!ffprobe) return null;
   const limit = Math.max(1, Math.min(32 * 1048576, Math.floor(Number(bytes) || 0)));
 
-  const res = await fetch(url, {
+  const res = await publicFetch(url, {
     headers: { ...headers, 'user-agent': ua(), range: `bytes=0-${limit - 1}` },
     signal: tmo(config.verifyTimeoutMs), redirect: 'follow'
   });
@@ -123,7 +127,7 @@ export async function probeRange(url, bytes = config.verifyBytes, headers = {}) 
 
 // download just the first 512 bytes and identify the container
 export async function sniffRemote(url, headers = {}) {
-  const res = await fetch(url, {
+  const res = await publicFetch(url, {
     headers: { ...headers, 'user-agent': ua(), range: 'bytes=0-511' },
     signal: tmo(config.verifyTimeoutMs), redirect: 'follow'
   });
@@ -140,9 +144,9 @@ export async function sniffRemote(url, headers = {}) {
 async function verifyHls(cand) {
   // HLS no longer needs ffmpeg (engine/media/hls.js downloads the segments
   // itself), so a live manifest is all we check.
-  const res = await fetch(cand.url, {
+  const res = await fetchManifest(cand.url, {
     headers: { ...cand.headers, 'user-agent': ua() },
-    signal: tmo(config.verifyTimeoutMs), redirect: 'follow'
+    signal: tmo(config.verifyTimeoutMs),
   });
   if (!res.ok) {
     try { await res.body?.cancel(); } catch { /* already closed */ }

@@ -17,8 +17,8 @@ const ROOT = path.resolve(__dirname, '..');
 // (matched on the path relative to the bot root).
 const PRESERVED = new Set([
   'lib/hotReload.js', 'lib/telemetry.js', 'lib/cleanup.js', 'lib/diskGuard.js', 'lib/tempManager.js',
-  'lib/jobQueue.js', 'lib/persistentJobs.js', 'lib/jobDelivery.js', 'lib/accountSockets.js',
-  'lib/safeLog.js', 'lib/jsonStore.js', 'lib/youtube/auth.js', 'lib/dbBackup.js',
+  'lib/jobQueue.js', 'lib/accountSockets.js', 'lib/sqlite.js', 'lib/authStore.js', 'lib/messageStore.js',
+  'lib/safeLog.js', 'lib/jsonStore.js',
   'gateway/guards.js',
 ]);
 
@@ -48,7 +48,7 @@ function shouldEvict(resolvedPath) {
   if (rel.startsWith('node_modules/')) return false;
   if (PRESERVED.has(rel)) return false;
   if (rel === 'config.js' || rel === 'gateway/handler.js' || rel === 'gateway/registry.js' || rel === 'gateway/ctx.js') return true;
-  // gateway/sessions, gateway/users and gateway/dashboard hold sockets, timers and state.
+  // gateway/sessions and gateway/users hold sockets, timers and state.
   if (rel.startsWith('gateway/')) return false;
   if (rel.startsWith('commands/')) return true;
   if (rel.startsWith('lib/')) return true;

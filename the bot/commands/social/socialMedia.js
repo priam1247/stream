@@ -1,16 +1,22 @@
 'use strict';
 
+const selections = require('../../lib/selections');
+
 /**
- * Public Facebook and Instagram downloads for .fb and .instagram.
+ * Public TikTok, Facebook and Instagram downloads for .tiktok, .fb and .instagram.
  *
  * Gronka (lib/downloads/gronka.js) is the ONLY source. One request returns the
  * finished file(s); if it fails the command reports Gronka's reason and stops.
- * There is no second provider, no yt-dlp and no local pipeline behind it, so a
+ * There is no second provider and no local pipeline behind it, so a
  * broken source shows up as a clear error that can be fixed.
+ *
+ * Delivery follows .movie/.kk: each file is downloaded to ./temp, sent to
+ * WhatsApp from disk, then deleted (see lib/downloads/stage.js).
  */
 
 const defaultGronka = require('../../lib/downloads/gronka');
 const { safeUrl } = require('../../lib/publicMediaDownload');
+const { withStagedMedia } = require('../../lib/downloads/stage');
 const log = require('../../lib/logger')('social-media');
 
 const MAX_ITEMS = 10;
@@ -35,6 +41,10 @@ function normalizeInputUrl(value, platform) {
     if (!['facebook.com', 'fb.watch', 'fb.com'].some(matches)) throw fail('BAD_LINK', 'unsupported Facebook link');
     return url.href;
   }
+  if (platform === 'tiktok') {
+    if (!matches('tiktok.com')) throw fail('BAD_LINK', 'unsupported TikTok link');
+    return url.href;
+  }
   if (!['instagram.com', 'instagr.am', 'ddinstagram.com'].some(matches)) {
     throw fail('BAD_LINK', 'unsupported Instagram link');
   }
@@ -42,7 +52,7 @@ function normalizeInputUrl(value, platform) {
   return url.href;
 }
 
-function createSocialMedia({ logger = log, gronka = defaultGronka } = {}) {
+function createSocialMedia({ logger = log, gronka = defaultGronka, stage = withStagedMedia } = {}) {
   async function resolveViaGronka(url) {
     if (!gronka.enabled) {
       throw fail('NOT_CONFIGURED', 'GRONKA_API_KEY is not set', { userMessage: 'Downloads are not set up yet. The owner needs to set GRONKA_API_KEY.' });
@@ -53,11 +63,14 @@ function createSocialMedia({ logger = log, gronka = defaultGronka } = {}) {
       if (file.kind === 'audio' || file.type === 'audio') continue;
       const safe = safeMediaUrl(file.url);
       if (!safe) continue;
-      const image = file.type === 'image' || file.kind === 'file';
+      const isImage = file.type === 'image' || file.kind === 'image';
+      const isFile = file.type === 'file' || file.kind === 'file';
       const ext = (/\.(png|webp|jpe?g)(?:\?|$)/i.exec(file.filename || file.url) || [])[1] || '';
-      items.push(image
+      items.push(isImage
         ? { url: safe, kind: 'image', mimeType: /png/i.test(ext) ? 'image/png' : /webp/i.test(ext) ? 'image/webp' : 'image/jpeg' }
-        : { url: safe, kind: 'video', title: defaultGronka.titleFromFilename(file.filename || result.filename) });
+        : isFile
+          ? { url: safe, kind: 'file', title: file.filename || result.filename, mimeType: file.mimeType || 'application/octet-stream' }
+          : { url: safe, kind: 'video', title: defaultGronka.titleFromFilename(file.filename || result.filename) });
       if (items.length >= MAX_ITEMS) break;
     }
     if (!items.length) throw fail('NO_MEDIA', 'Gronka returned no safe media URL', { userMessage: 'The download service returned no file for that link.' });
@@ -68,6 +81,13 @@ function createSocialMedia({ logger = log, gronka = defaultGronka } = {}) {
     const url = normalizeInputUrl(input, 'facebook');
     const video = (await resolveViaGronka(url)).find((item) => item.kind === 'video');
     if (!video) throw fail('NO_MEDIA', 'Gronka returned no video', { userMessage: 'That Facebook link has no downloadable video.' });
+    return { url: video.url, kind: 'video', title: video.title || '' };
+  }
+
+  async function resolveTiktok(input) {
+    const url = normalizeInputUrl(input, 'tiktok');
+    const video = (await resolveViaGronka(url)).find((item) => item.kind === 'video');
+    if (!video) throw fail('NO_MEDIA', 'Gronka returned no video', { userMessage: 'That TikTok link has no downloadable video.' });
     return { url: video.url, kind: 'video', title: video.title || '' };
   }
 
@@ -83,25 +103,39 @@ function createSocialMedia({ logger = log, gronka = defaultGronka } = {}) {
       let lastError = null;
       for (const item of items) {
         const caption = item.caption || '';
-        const body = item.kind === 'video'
-          ? { video: { url: item.url }, mimetype: 'video/mp4', ...(caption ? { caption } : {}) }
-          : { image: { url: item.url }, mimetype: item.mimeType || 'image/jpeg', ...(caption ? { caption } : {}) };
+        const isVideo = item.kind === 'video';
+        const isFile = item.kind === 'file';
         try {
-          await sock.sendMessage(chatId, body, { quoted: msg });
+          // one file on disk at a time: download → send → delete
+          await stage(item.url, { kind: isVideo || isFile ? 'video' : 'image', label: platform || 'social' }, async (staged) => {
+            const imageMime = staged.kind === 'image' ? staged.mime : (item.mimeType || 'image/jpeg');
+            const body = isVideo
+              ? { video: { url: staged.file }, mimetype: staged.mime || 'video/mp4', ...(caption ? { caption } : {}) }
+              : isFile
+                ? { document: { url: staged.file }, mimetype: staged.mime || item.mimeType || 'application/octet-stream', fileName: item.title || 'download', ...(caption ? { caption } : {}) }
+                : { image: { url: staged.file }, mimetype: imageMime, ...(caption ? { caption } : {}) };
+            await sock.sendMessage(chatId, body, selections.quoteOpts(msg));
+          });
           sent++;
         } catch (error) {
           lastError = error;
-          logger.warn?.(`${item.kind} upload failed (SEND_FAILED)`);
+          logger.warn?.(`${item.kind} delivery failed (${error?.code || 'SEND_FAILED'})`);
         }
       }
-      if (!sent) throw fail('SEND_FAILED', 'WhatsApp could not send the resolved media');
-      if (lastError) logger.warn?.('some carousel media could not be sent (SEND_FAILED)');
+      if (!sent) {
+        // a clear reason (file too big, storage full, link expired) beats a generic one
+        if (lastError?.userMessage) throw lastError;
+        throw fail('SEND_FAILED', 'WhatsApp could not send the resolved media');
+      }
+      if (lastError) logger.warn?.('some carousel media could not be sent');
       return sent;
     };
 
     await react('⏳');
     try {
-      const items = platform === 'facebook' ? [await resolveFacebook(url)] : await resolveInstagram(url);
+      const items = platform === 'facebook' ? [await resolveFacebook(url)]
+        : platform === 'tiktok' ? [await resolveTiktok(url)]
+          : await resolveInstagram(url);
       const sent = await sendItems(items);
       await react('✅');
       for (const item of items) {
@@ -117,18 +151,18 @@ function createSocialMedia({ logger = log, gronka = defaultGronka } = {}) {
     }
   }
 
-  return { resolveFacebook, resolveInstagram, downloadAndSend };
+  return { resolveFacebook, resolveTiktok, resolveInstagram, downloadAndSend };
 }
 
 function friendlyError(error, platform) {
   if (error?.userMessage) return `❌ ${error.userMessage}`;
   if (String(error?.code || '') === 'BAD_LINK') {
-    return platform === 'facebook'
-      ? '❌ Please provide a public Facebook video or reel link.'
-      : '❌ Please provide a public Instagram post, reel, or video link.';
+    if (platform === 'facebook') return '❌ Please provide a public Facebook video or reel link.';
+    if (platform === 'tiktok') return '❌ Please provide a public TikTok video link.';
+    return '❌ Please provide a public Instagram post, reel, or video link.';
   }
   if (String(error?.code || '') === 'SEND_FAILED') return '❌ WhatsApp could not send that media. Try again.';
-  return `❌ ${platform === 'facebook' ? 'Facebook' : 'Instagram'} download failed. Try again later.`;
+  return `❌ ${platform === 'facebook' ? 'Facebook' : platform === 'tiktok' ? 'TikTok' : 'Instagram'} download failed. Try again later.`;
 }
 
 module.exports = {

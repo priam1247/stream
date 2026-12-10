@@ -41,7 +41,9 @@ const norm = (d) => ({
   year: String(d.y || d.year || '').slice(0, 4) || null,
   poster: d.i?.imageUrl || null,
   rating: null,
-  overview: d.s || '',
+  // `s` is the cast list ("Leonardo DiCaprio, Joseph Gordon-Levitt"), not a
+  // plot. Leave overview empty so a real description from another source wins.
+  overview: '',
   actors: d.s || '',
   popularity: d.rank || 0,
 });

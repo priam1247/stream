@@ -1,0 +1,35 @@
+/node_modules/
+.env
+.env.*
+!.env.example
+/session/
+/sessions/
+/temp/
+/tmp/
+/bin/
+/data/
+/logs/
+/secrets/
+/cookies/
+# Runtime database: contains WhatsApp login keys — never commit it.
+# (The bot recreates it on first start and restores from bot.sqlite.backup
+# or the remote auth mirror when one is configured.)
+database/*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite.backup
+*.sqlite.backup.tmp-*
+*.corrupt
+*.bak
+*.migrated
+.DS_Store
+
+# scratch debug scripts
+*.tmp.js
+
+# Cloned separately for reference (chiok999/reelbox); not part of this repo
+/reelbox/
+
+# Downloaded separately for reference (supreme-Lord2/xjx); not part of this repo
+/xjx-main/
+/xjx-main.zip

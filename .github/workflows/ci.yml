@@ -44,13 +44,21 @@ jobs:
         working-directory: the bot
         run: npm run test:media
 
-      - name: Background job tests
+      - name: Bugfix regression tests
         working-directory: the bot
-        run: npm run test:jobs
+        run: npm run test:bugfixes
 
       - name: Session and routing tests
         working-directory: the bot
         run: npm run test:sessions
+
+      - name: Worker pool tests
+        working-directory: the bot
+        run: npm run test:workers
+
+      - name: Storage and auth mirror tests
+        working-directory: the bot
+        run: npm run test:storage
 
       - name: Verify standalone dashboard typecheck & build
         working-directory: dashboard

@@ -27,6 +27,8 @@ let staticCache = { root: null, bytes: 0, at: 0 };
 // Active reservations: id -> { id, mb, label, at, tagDir, tagPrefix }
 let nextReservationId = 1;
 const reservations = new Map();
+const externalReservations = new Map();
+let reservationBridge = null;
 
 function walkBytes(targetPath) {
   let st;
@@ -95,7 +97,7 @@ function budgetMB(overrideBudgetMB) {
     return Number.isFinite(n) && n > 0 ? n : 0;
   }
   const envVal = Number(process.env.DISK_BUDGET_MB ?? config.disk?.budgetMB ?? 9000);
-  return Number.isFinite(envVal) && envVal > 0 ? envVal : 9000;
+  return Number.isFinite(envVal) && envVal >= 0 ? envVal : 9000;
 }
 
 function statfsInfo(dir, statfsSync = fs.statfsSync) {
@@ -138,23 +140,32 @@ function writtenForReservationMB(entry) {
   return bytes / MB;
 }
 
+function reservationEntries() {
+  return [...reservations.values(), ...externalReservations.values()];
+}
+
 function reservedMB() {
   let total = 0;
-  for (const entry of reservations.values()) {
+  for (const entry of reservationEntries()) {
     const alreadyOnDisk = writtenForReservationMB(entry);
     total += Math.max(0, entry.mb - alreadyOnDisk);
   }
   return total;
 }
 
-function activeReservations() {
-  return [...reservations.values()].map((r) => ({
-    id: r.id,
-    mb: r.mb,
-    label: r.label,
-    at: r.at,
-  }));
+function setReservationBridge(fn) { reservationBridge = typeof fn === 'function' ? fn : null; }
+function setExternalReservation(id, entry) {
+  if (!id) return;
+  if (!entry) externalReservations.delete(String(id));
+  else externalReservations.set(String(id), { ...entry, id: String(id) });
 }
+function clearExternalReservations(ids = []) {
+  for (const id of ids) externalReservations.delete(String(id));
+}
+function reservationSnapshot() {
+  return reservationEntries().map(({ id, mb, label, tagDir, tagPrefix }) => ({ id: String(id), mb, label, tagDir, tagPrefix }));
+}
+
 
 /**
  * Full disk picture comparing the bot's 9 GB folder budget against `statfs`.
@@ -248,16 +259,24 @@ function reserveSpace(dir, requiredMB, {
     tagPrefix,
   };
   reservations.set(id, entry);
+  const bridgeId = `${process.pid}:${id}`;
+  const mirror = (action) => {
+    try { reservationBridge?.(action, { id: bridgeId, mb: entry.mb, label: entry.label, tagDir: entry.tagDir, tagPrefix: entry.tagPrefix }); } catch { /* best effort IPC */ }
+  };
+  mirror('set');
 
   let released = false;
   const release = () => {
     if (released) return false;
     released = true;
-    return reservations.delete(id);
+    const deleted = reservations.delete(id);
+    mirror('delete');
+    return deleted;
   };
   const update = (nextMB) => {
     if (released || !reservations.has(id)) return;
     entry.mb = Math.max(0, Number(nextMB) || 0);
+    mirror('set');
   };
 
   return { id, mb: need, release, update };
@@ -271,30 +290,17 @@ function movieRequiredMB(sizeMB, options = {}) {
   return Math.max(floor, size * multiplier + overhead);
 }
 
-function requireMovieSpace(dir, sizeMB, options = {}, statfsSync = fs.statfsSync, extraOpts = {}) {
-  return requireFreeSpace(dir, movieRequiredMB(sizeMB, options), statfsSync, extraOpts);
-}
 
 function reserveMovieSpace(dir, sizeMB, options = {}, reserveOpts = {}) {
   return reserveSpace(dir, movieRequiredMB(sizeMB, options), reserveOpts);
 }
 
-function requireMediaDownloadSpace(dir, media = {}, statfsSync = fs.statfsSync, extraOpts = {}) {
-  return requireFreeSpace(dir, Number(media.diskMinFreeMB ?? 1200), statfsSync, extraOpts);
-}
 
-function reserveMediaSpace(dir, media = {}, reserveOpts = {}) {
-  return reserveSpace(dir, Number(media.diskMinFreeMB ?? 1200), reserveOpts);
-}
 
-function requireMediaCopySpace(dir, sizeMB, media = {}, statfsSync = fs.statfsSync, extraOpts = {}) {
-  const multiplier = Number(media.diskCopyMultiplier ?? 1.2);
-  const overhead = Number(media.diskCopyOverheadMB ?? 300);
-  return requireFreeSpace(dir, Number(sizeMB) * multiplier + overhead, statfsSync, extraOpts);
-}
 
 function _clearReservationsForTests() {
   reservations.clear();
+  externalReservations.clear();
   staticCache = { root: null, bytes: 0, at: 0 };
 }
 
@@ -306,15 +312,18 @@ module.exports = {
   statfsInfo,
   freeMB,
   reservedMB,
-  activeReservations,
+  setReservationBridge,
+  setExternalReservation,
+  clearExternalReservations,
+  reservationSnapshot,
   inspectDisk,
   requireFreeSpace,
   reserveSpace,
   movieRequiredMB,
-  requireMovieSpace,
+  
   reserveMovieSpace,
-  requireMediaDownloadSpace,
-  reserveMediaSpace,
-  requireMediaCopySpace,
+  
+  
+  
   _clearReservationsForTests,
 };

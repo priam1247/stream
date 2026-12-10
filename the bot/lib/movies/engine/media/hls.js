@@ -14,24 +14,76 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import net from 'node:net';
+import { createRequire } from 'node:module';
 import config from '../config.js';
 import { readBounded, readPlaylist } from '../utils/httpBody.js';
 
-const UA = () => config.userAgent;
-const rawConcurrency = Number(process.env.HLS_CONCURRENCY || 4);
-const SEGMENT_CONCURRENCY = Number.isFinite(rawConcurrency) && rawConcurrency >= 1
-  ? Math.min(16, Math.floor(rawConcurrency)) : 4;
-// Native fallback buffers individual segments for AES decryption. Bound those
-// buffers even when an upstream host ignores the requested download size cap.
-const MAX_SEGMENT_BYTES = 32 * 1024 * 1024;
+const require = createRequire(import.meta.url);
+const { Agent, fetch: undiciFetch } = require('undici');
+const { isPublicAddress, publicLookup } = require('../../../publicMediaDownload');
 
-const request = (url, headers = {}, timeoutMs, signal) => {
+const UA = () => config.userAgent;
+const rawConcurrency = Number(process.env.HLS_CONCURRENCY || 8);
+const SEGMENT_CONCURRENCY = Number.isFinite(rawConcurrency) && Math.floor(rawConcurrency) >= 1
+  ? Math.floor(rawConcurrency) : 8;
+// Native fallback buffers individual segments for AES decryption. Bound the
+// aggregate in-flight segment memory even when an upstream ignores Range.
+const MAX_SEGMENT_BYTES = 16 * 1024 * 1024;
+
+// SSRF guard (same machinery as the verified-manifest path): every URL this
+// downloader fetches — playlist, variant, segment, key, and every redirect
+// hop — must be a public HTTP(S) address, and DNS answers are checked and
+// pinned by the dispatcher so a public name cannot resolve to the LAN.
+// `allowPrivate` exists only so offline test fixtures can use 127.0.0.1;
+// production callers never pass it.
+const publicDispatcher = new Agent({ connect: { lookup: publicLookup() } });
+const initialGlobalFetch = globalThis.fetch;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const unsafeSource = (message) => Object.assign(new Error(message), { code: 'UNSAFE_SOURCE' });
+
+function assertPublicHlsUrl(rawUrl, allowPrivate) {
+  let parsed;
+  try { parsed = new URL(String(rawUrl)); } catch { throw unsafeSource('Unsafe HLS URL'); }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+    throw unsafeSource('Unsafe HLS URL');
+  }
+  if (allowPrivate) return parsed;
+  if (parsed.protocol !== 'https:' || parsed.port) throw unsafeSource('Unsafe HLS URL');
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  const ip = host.replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+    throw unsafeSource('Unsafe HLS host');
+  }
+  if (net.isIP(ip) && !isPublicAddress(ip)) throw unsafeSource('Unsafe HLS host');
+  return parsed;
+}
+
+const request = async (url, headers = {}, timeoutMs, signal, allowPrivate = false) => {
   const timeout = AbortSignal.timeout(timeoutMs || Math.max(20000, config.verifyTimeoutMs * 3));
-  return fetch(url, {
-    headers: { 'user-agent': UA(), accept: '*/*', ...headers },
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    redirect: 'follow'
-  });
+  const fetchSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  let current = assertPublicHlsUrl(url, allowPrivate).href;
+  let currentHeaders = { 'user-agent': UA(), accept: '*/*', ...headers };
+  for (let hop = 0; hop <= 5; hop++) {
+    const requestFetch = globalThis.fetch !== initialGlobalFetch ? globalThis.fetch : undiciFetch;
+    const res = await requestFetch(current, {
+      headers: currentHeaders,
+      signal: fetchSignal,
+      redirect: 'manual',
+      ...(allowPrivate ? {} : { dispatcher: publicDispatcher }),
+    });
+    if (!REDIRECT_STATUSES.has(res.status)) return res;
+    const location = res.headers.get('location');
+    try { await res.body?.cancel(); } catch { /* already closed */ }
+    if (!location || hop === 5) throw unsafeSource('HLS redirect limit reached');
+    const next = assertPublicHlsUrl(new URL(location, current).href, allowPrivate);
+    if (next.origin !== new URL(current).origin) {
+      currentHeaders = Object.fromEntries(Object.entries(currentHeaders)
+        .filter(([name]) => !/^(authorization|cookie|proxy-authorization)$/i.test(name)));
+    }
+    current = next.href;
+  }
+  throw unsafeSource('HLS redirect limit reached');
 };
 
 const abs = (u, base) => { try { return new URL(u, base).toString(); } catch { return u; } };
@@ -124,8 +176,8 @@ export function parseMedia(playlist, baseUrl) {
   return { segments, initUrl, initKey, mediaSequence, encrypted };
 }
 
-async function fetchKey(keyInfo, headers, signal) {
-  const res = await request(keyInfo.uri, headers, undefined, signal);
+async function fetchKey(keyInfo, headers, signal, allowPrivate = false) {
+  const res = await request(keyInfo.uri, headers, undefined, signal, allowPrivate);
   if (!res.ok) {
     try { await res.body?.cancel(); } catch { /* already closed */ }
     throw new Error(`HLS key HTTP ${res.status}`);
@@ -149,11 +201,11 @@ function decrypt(buffer, key, ivHex, seq) {
 }
 
 /** Download one bounded segment (with one retry) into memory. */
-async function fetchSegment(seg, headers, timeoutMs, maxBytes, signal) {
+async function fetchSegment(seg, headers, timeoutMs, maxBytes, signal, allowPrivate = false) {
   const limit = Math.min(MAX_SEGMENT_BYTES, maxBytes > 0 ? maxBytes + 16 : MAX_SEGMENT_BYTES);
   for (let attempt = 0; ; attempt++) {
     try {
-      const res = await request(seg.url, headers, timeoutMs, signal);
+      const res = await request(seg.url, headers, timeoutMs, signal, allowPrivate);
       if (!res.ok) {
         try { await res.body?.cancel(); } catch { /* already closed */ }
         throw new Error(`HLS segment HTTP ${res.status}`);
@@ -196,9 +248,9 @@ export async function downloadHlsNative(url, dest, options = {}) {
   }
 }
 
-async function downloadHlsNativeInner(url, dest, { headers = {}, onProgress, maxHeight, maxBytes, signal } = {}) {
+async function downloadHlsNativeInner(url, dest, { headers = {}, onProgress, maxHeight, maxBytes, signal, allowPrivateHosts = false } = {}) {
   let playlistUrl = url;
-  const masterRes = await request(playlistUrl, headers, undefined, signal);
+  const masterRes = await request(playlistUrl, headers, undefined, signal, allowPrivateHosts);
   if (!masterRes.ok) {
     try { await masterRes.body?.cancel(); } catch { /* already closed */ }
     throw new Error(`HLS playlist HTTP ${masterRes.status}`);
@@ -220,7 +272,7 @@ async function downloadHlsNativeInner(url, dest, { headers = {}, onProgress, max
     if (separateAudio) throw new Error('separate audio rendition requires ffmpeg or N_m3u8DL-RE');
     playlistUrl = chosen.url;
     variantHeight = chosen.height;
-    const res = await request(playlistUrl, headers, undefined, signal);
+    const res = await request(playlistUrl, headers, undefined, signal, allowPrivateHosts);
     if (!res.ok) {
       try { await res.body?.cancel(); } catch { /* already closed */ }
       throw new Error(`HLS variant HTTP ${res.status}`);
@@ -235,9 +287,9 @@ async function downloadHlsNativeInner(url, dest, { headers = {}, onProgress, max
 
   // Container decision: sniff the first decrypted payload, not the URL.
   const firstKey = initUrl ? initKey : segments[0].key;
-  const firstBuf = await fetchSegment(initUrl ? { url: initUrl, key: initKey } : segments[0], headers, undefined, maxBytes, signal);
+  const firstBuf = await fetchSegment(initUrl ? { url: initUrl, key: initKey } : segments[0], headers, undefined, maxBytes, signal, allowPrivateHosts);
   const first = firstKey
-    ? decrypt(firstBuf, await fetchKey(firstKey, headers, signal), firstKey.iv, mediaSequence)
+    ? decrypt(firstBuf, await fetchKey(firstKey, headers, signal, allowPrivateHosts), firstKey.iv, mediaSequence)
     : firstBuf;
   const isTs = first.length > 188 && first[0] === 0x47 && first[188] === 0x47;
   const ext = isTs ? '.ts' : '.mp4';
@@ -245,22 +297,17 @@ async function downloadHlsNativeInner(url, dest, { headers = {}, onProgress, max
   const outPath = dest.toLowerCase().endsWith(ext) ? dest : dest.replace(/\.(mp4|mkv|ts|m4v)$/i, '') + ext;
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
 
-  const fd = fs.openSync(outPath, 'w');
+  const output = await fs.promises.open(outPath, 'w');
   let bytes = 0;
   let done = 0;
   const total = segments.length + (initUrl ? 1 : 0);
   const keys = new Map();
 
-  const write = (buf) => {
+  const write = async (buf) => {
     if (maxBytes && bytes + buf.length > maxBytes) {
       throw Object.assign(new Error('HLS stream larger than the cap'), { code: 'TOO_BIG' });
     }
-    let offset = 0;
-    while (offset < buf.length) {
-      const written = fs.writeSync(fd, buf, offset, buf.length - offset);
-      if (!written) throw new Error('could not write HLS output');
-      offset += written;
-    }
+    await output.writeFile(buf);
     bytes += buf.length;
     done += 1;
     try { onProgress?.(done, total, bytes); } catch { /* progress is best effort */ }
@@ -269,30 +316,30 @@ async function downloadHlsNativeInner(url, dest, { headers = {}, onProgress, max
   const keyFor = async (keyInfo) => {
     if (!keyInfo) return null;
     const cacheKey = keyInfo.uri;
-    if (!keys.has(cacheKey)) keys.set(cacheKey, fetchKey(keyInfo, headers, signal));
+    if (!keys.has(cacheKey)) keys.set(cacheKey, fetchKey(keyInfo, headers, signal, allowPrivateHosts));
     return keys.get(cacheKey);
   };
 
   let completed = false;
   try {
-    write(first);                                   // init, or segment #0
+    await write(first);                             // init, or segment #0
     const start = initUrl ? 0 : 1;                  // segment #0 already written
 
     // Bounded concurrency and per-segment limits protect the host's memory.
     for (let i = start; i < segments.length; i += SEGMENT_CONCURRENCY) {
       const chunk = segments.slice(i, i + SEGMENT_CONCURRENCY);
       const buffers = await Promise.all(chunk.map(async (seg, offset) => {
-        const raw = await fetchSegment(seg, headers, undefined, maxBytes, signal);
+        const raw = await fetchSegment(seg, headers, undefined, maxBytes, signal, allowPrivateHosts);
         const key = await keyFor(seg.key);
         return key ? decrypt(raw, key, seg.key.iv, mediaSequence + i + offset) : raw;
       }));
-      for (const buf of buffers) write(buf);
+      for (const buf of buffers) await write(buf);
     }
     if (bytes < 10 * 1024) throw new Error('HLS download produced no data');
     completed = true;
     return { file: outPath, bytes, variant: variantHeight, encrypted, segments: segments.length };
   } finally {
-    try { fs.closeSync(fd); } catch { /* ignore */ }
+    try { await output.close(); } catch { /* ignore */ }
     if (!completed) { try { fs.rmSync(outPath, { force: true }); } catch { /* ignore */ } }
   }
 }

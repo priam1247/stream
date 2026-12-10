@@ -27,7 +27,6 @@ process.env.ADMIN_NUMBERS = '15550000002';
 process.env.COMMAND_COOLDOWN_MS = '60000';
 
 const access = botRequire('../gateway/users/access');
-access.readWL = () => ({ users: [{ number: '15550001111', enabled: true }] });
 const database = botRequire('../lib/database');
 let switches = [];
 database.getBotState = () => true;
@@ -104,24 +103,16 @@ test('choices and quoted replies from the same chat do not cross account boundar
   assert.notEqual(offerA, offerB);
 });
 
-test('linked accounts can invoke commands without dashboard command switches', async () => {
-  const member = socket(second, 'linked:15550009999');
-  await handler.handleMessage(member, msg('.p', 'member-no-policy'));
-  assert.match(member.sent.map((value) => value.text || '').join(' '), /pong/i);
-});
-
-test('hot reload retains account sockets and delivery state while updating handlers', async () => {
+test('hot reload retains account sockets while updating handlers', async () => {
   process.env.FAKE_YTDLP = '1';
   process.env.NM3U8DL_DISABLE_AUTOINSTALL = '1';
   const sockets = botRequire('../lib/accountSockets');
-  const delivery = botRequire('../lib/jobDelivery');
   const sock = socket(second, 'linked:15550009999');
   sockets.setOnline(sock.__sessionId, sock);
   const { reloadRuntime } = botRequire('../lib/hotReload');
   const result = reloadRuntime();
   assert.ok(result.evicted > 0);
   assert.strictEqual(botRequire('../lib/accountSockets'), sockets);
-  assert.strictEqual(botRequire('../lib/jobDelivery'), delivery);
   assert.strictEqual(sockets.getOnline(sock.__sessionId), sock);
   await result.handler.handleMessage(sock, msg('.ping', 'after-reload'));
   assert.match(sock.sent.map((m) => m.text || '').join(' '), /pong/i);

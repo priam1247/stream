@@ -12,19 +12,31 @@ const config = require('../config');
 // Read a LID <-> PN mapping from the session folder (never cache misses:
 // the mapping file can appear after the first message)
 const lidCache = new Map();
+const MAX_LID_CACHE = 4096;
+const rememberLid = (key, value) => {
+  lidCache.delete(key);
+  while (lidCache.size >= MAX_LID_CACHE) lidCache.delete(lidCache.keys().next().value);
+  lidCache.set(key, value);
+};
 const getLidMappingValue = (user, direction, sessionDir = null) => {
   if (!user) return null;
   const sessionPath = path.resolve(sessionDir || path.join(__dirname, '..', config.sessionName || 'session'));
   const cacheKey = `${sessionPath}:${direction}:${user}`;
-  if (lidCache.has(cacheKey)) return lidCache.get(cacheKey);
+  if (lidCache.has(cacheKey)) {
+    const cached = lidCache.get(cacheKey);
+    lidCache.delete(cacheKey); lidCache.set(cacheKey, cached);
+    return cached;
+  }
 
   const suffix = direction === 'pnToLid' ? '.json' : '_reverse.json';
-  const filePath = path.join(sessionPath, `lid-mapping-${user}${suffix}`);
   try {
-    if (!fs.existsSync(filePath)) return null;
-    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    // Login keys (including LID mappings) live in database/bot.sqlite now;
+    // authStore falls back to a not-yet-imported file in the folder.
+    const text = require('./authStore').readText(sessionPath, `lid-mapping-${user}${suffix}`);
+    if (text == null) return null;
+    const raw = String(text).trim();
     const value = raw ? JSON.parse(raw) : null;
-    if (value) lidCache.set(cacheKey, value);
+    if (value) rememberLid(cacheKey, value);
     return value || null;
   } catch {
     return null;

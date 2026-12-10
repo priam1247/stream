@@ -7,9 +7,8 @@
  * Returns a list for the commands that offer numbered results.
  */
 
-const YT = require('./youtubedl');
 const config = require('../../config');
-const ytInnertube = require('./innertube');
+const { extractYouTubeId, canonicalYouTubeUrl } = require('../downloads/xjx');
 
 const DEFAULT_LIMIT = 5;
 // Cache search metadata briefly, never media files or provider download URLs.
@@ -32,12 +31,11 @@ async function withTimeout(promise, ms, fallback) {
 
 const clean = (s) => String(s || '').trim();
 
-/** Normalise both sources into the same shape (yt-dlp says "uploader"). */
-const toResult = ({ url, id, title, author, uploader, duration, thumbnail }) => ({
+const toResult = ({ url, id, title, author, duration, thumbnail }) => ({
   url: url || (id ? `https://www.youtube.com/watch?v=${id}` : ''),
-  id: id || YT.extractVideoId(url || '') || '',
+  id: id || extractYouTubeId(url || '') || '',
   title: clean(title) || 'Unknown title',
-  author: clean(author || uploader),
+  author: clean(author),
   duration: Number(duration) || 0,
   thumbnail: clean(thumbnail) || (id ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : ''),
 });
@@ -49,7 +47,7 @@ async function viaYtSearch(query, limit) {
     const videos = (found && found.videos) || [];
     return videos.slice(0, limit).map(v => toResult({
       url: v.url,
-      id: v.videoId || YT.extractVideoId(v.url || ''),
+      id: v.videoId || extractYouTubeId(v.url || ''),
       title: v.title,
       author: v.author?.name,
       duration: v.seconds,
@@ -57,16 +55,6 @@ async function viaYtSearch(query, limit) {
     })).filter(r => r.url);
   } catch (e) {
     console.warn('[search] yt-search failed:', e.message);
-    return [];
-  }
-}
-
-async function viaYtDlp(query, limit) {
-  try {
-    const rows = await YT.searchVideos(query, { limit, timeout: 60000 });
-    return rows.map(toResult).filter(r => r.url);
-  } catch (e) {
-    console.warn('[search] yt-dlp search failed:', e.message);
     return [];
   }
 }
@@ -81,13 +69,8 @@ async function searchYouTube(query, { limit = DEFAULT_LIMIT } = {}) {
   if (!q) return [];
 
   // A link is not a search
-  if (YT.isYouTubeUrl(q)) {
-    const id = YT.extractVideoId(q);
-    const url = YT.normalizeYouTubeUrl(q);
-    let meta = {};
-    try { meta = await YT.getInfo(url, { timeout: 45000 }); } catch { /* download reports the rest */ }
-    return [toResult({ url, id, title: meta.title, author: meta.uploader, duration: meta.duration, thumbnail: meta.thumbnail })];
-  }
+  const linkUrl = canonicalYouTubeUrl(q);
+  if (linkUrl) return [toResult({ url: linkUrl, id: extractYouTubeId(q) })];
 
   const cached = searchCache.get(q.toLowerCase());
   if (cached && Date.now() - cached.at < SEARCH_TTL_MS && cached.rows.length >= limit) {
@@ -95,42 +78,11 @@ async function searchYouTube(query, { limit = DEFAULT_LIMIT } = {}) {
   }
   if (cached && Date.now() - cached.at >= SEARCH_TTL_MS) searchCache.delete(q.toLowerCase());
 
-  // yt-search is normally fastest. A stalled HTML scrape must not hold up
-  // the other engines indefinitely; their real errors still reach the caller.
-  const wide = Math.max(limit, 5);
-  const first = await withTimeout(viaYtSearch(q, wide), 3500, []);
-  if (first.length >= limit) { remember(q, first); return first.slice(0, limit); }
-
-  const merged = [...first];
-  const addUnique = (rows) => {
-    for (const r of rows) {
-      if (!merged.some(x => x.id && r.id && x.id === r.id)) merged.push(r);
-    }
-  };
-
-  try {
-    const itRows = await ytInnertube.searchVideos(q, { limit });
-    addUnique(itRows.map(toResult).filter(r => r.url));
-  } catch { /* fall through to yt-dlp */ }
-
-  if (merged.length >= limit) { remember(q, merged); return merged.slice(0, limit); }
-
-  const second = await viaYtDlp(q, limit);
-  addUnique(second);
-  remember(q, merged);
-  return merged.slice(0, limit);
+  const rows = await withTimeout(viaYtSearch(q, Math.max(limit, 5)), 8000, []);
+  remember(q, rows);
+  return rows.slice(0, limit);
 }
 
 /** "1. Title — artist (3:32)" list for the picker message. */
-function formatResults(results, { header = '🔎 *Results*', note = `Reply with ${config.prefix}1, ${config.prefix}2, or ${config.prefix}cancel.` } = {}) {
-  const lines = results.map((r, i) => {
-    const time = r.duration
-      ? ` (${Math.floor(r.duration / 60)}:${String(r.duration % 60).padStart(2, '0')})`
-      : '';
-    const who = r.author ? ` — ${r.author}` : '';
-    return `*${i + 1}.* ${r.title}${time}${who}`;
-  });
-  return `${header}\n${lines.join('\n')}\n\n${note}`;
-}
 
-module.exports = { searchYouTube, formatResults, DEFAULT_LIMIT };
+module.exports = { searchYouTube, DEFAULT_LIMIT };

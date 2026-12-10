@@ -1,5 +1,7 @@
 'use strict';
 
+const selections = require('../../lib/selections');
+
 /**
  * .mfind — keyless music search and link resolver.
  *
@@ -10,16 +12,15 @@
  *
  * Deezer, iTunes, Spotify's embed page and SoundCloud's public API supply
  * metadata; the audio/video itself comes from a public YouTube or SoundCloud
- * upload through the standalone utils/ownMedia/ engine (direct player API →
- * HTTPS stream → ffmpeg). No yt-dlp binary, no keys, no accounts, no remote
- * resolver services, no protected streams.
+ * upload, which the Gronka download service turns into the final file.
  */
 
 const config = require('../../config');
 const musicSources = require('../../lib/music/deliver');
-const { QUALITIES } = require('../../lib/downloads/pipeline');
+const QUALITIES = [144, 240, 360, 480, 720, 1080];
 
 module.exports = {
+  worker: true, // runs in a download worker process (lib/workers)
   name: 'mfind',
   aliases: ['findmusic', 'msearch'],
   category: 'media',
@@ -28,7 +29,7 @@ module.exports = {
 
   async execute(sock, msg, args, extra) {
     const chatId = extra?.from || msg.key.remoteJid;
-    const say = (text) => sock.sendMessage(chatId, { text }, { quoted: msg });
+    const say = (text) => sock.sendMessage(chatId, { text }, selections.quoteOpts(msg));
 
     const rest = [];
     let first = false;

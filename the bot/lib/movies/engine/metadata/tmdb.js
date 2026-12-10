@@ -105,31 +105,8 @@ export async function findByImdb(imdbId) {
 }
 
 /** Season episode list (numbers + air dates) — used by .series "list episodes". */
-export async function seasonEpisodes(tvId, season) {
-  const d = await api(`/tv/${tvId}/season/${season}`);
-  return (d.episodes || []).map(e => ({
-    episode: e.episode_number,
-    title: e.name || '',
-    airDate: e.air_date || null,
-    runtime: e.runtime || 0,
-  }));
-}
 
 /** Netflix-style catalog via TMDB discover (watch provider 8 = Netflix). */
-export async function netflixCatalog(type = 'movie', page = 1) {
-  const d = await api(`/discover/${type === 'tv' ? 'tv' : 'movie'}`, {
-    with_watch_providers: 8,
-    watch_region: config.region,
-    sort_by: 'popularity.desc',
-    page
-  });
-  return (d.results || []).map(r => ({
-    title: type === 'tv' ? r.name : r.title,
-    year: ((type === 'tv' ? r.first_air_date : r.release_date) || '').slice(0, 4),
-    rating: r.vote_average?.toFixed?.(1) || null,
-    poster: IMG(r.poster_path)
-  }));
-}
 
 export default {
   id: 'tmdb', label: 'TMDB', needsKey: true, priority: 100,

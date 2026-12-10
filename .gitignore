@@ -3,7 +3,8 @@ node_modules/
 bin/
 
 # Runtime state and secrets for the nested checked-in bot workspace
-the bot/.env.production
+the bot/.env.*
+!the bot/.env.example
 the bot/database/*.json
 the bot/database/*.bak
 the bot/database/*.corrupt*
@@ -11,6 +12,10 @@ the bot/database/*.tmp
 the bot/database/*.sqlite
 the bot/database/*.sqlite-wal
 the bot/database/*.sqlite-shm
+the bot/database/*.sqlite.backup
+the bot/database/*.sqlite.backup.tmp-*
+the bot/database/.bot-instance.lock*
+the bot/database/*.migrated
 
 # WhatsApp credentials — never commit
 session/
@@ -56,7 +61,8 @@ venv/
 *.egg-info/
 .pytest_cache/
 .download-debug/
-downloads/
+/downloads/
+tools/downloader/downloads/
 
 # generated one-file deployment copies of the Scribd panel
 tools/scribd_download_singlefile.py

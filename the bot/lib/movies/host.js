@@ -146,11 +146,6 @@ function ffmpegPath() {
 function defaultQuality() {
   const direct = Number(moviesCfg().defaultQuality) || 0;
   if (direct) return direct;
-  try {
-    const settings = host('../mediaSettings');
-    const q = Number(settings && settings.get && settings.get('videoQuality', 0)) || 0;
-    if (q) return q;
-  } catch { /* ignore */ }
   return Number(cfg().video && cfg().video.defaultQuality) || 720;
 }
 
@@ -204,7 +199,7 @@ async function hlsDownload(url, dest, {
   if (!n || typeof n.downloadHls !== 'function') {
     throw Object.assign(new Error('nm3u8dl helper unavailable'), { code: 'NO_NM3U8DL' });
   }
-  const cap = Number(maxBytes) || Math.round(maxDownloadMB() * 1.2 * MB);
+  const cap = Number(maxBytes) || Math.round(maxDownloadMB() * MB);
   return n.downloadHls(url, dest, {
     headers,
     maxHeight,
@@ -330,17 +325,10 @@ async function release(file) {
 }
 
 /** One-line capability summary used by `.moviestatus` / `.providers`. */
-function statusLine() {
-  const caps = capabilities();
-  const ff = caps.ffmpeg.works ? `ffmpeg ${caps.ffmpeg.version || 'ok'}` : 'ffmpeg missing';
-  const re = caps.nm3u8dl.available ? `N_m3u8DL-RE (${caps.nm3u8dl.threads}t)` : 'HLS fallback';
-  const dl = caps.downloader ? 'downloader ✓' : 'downloader ✗';
-  return `${dl} · ${re} · ${ff} · no cache (file deleted after send)`;
-}
 
 module.exports = {
   // lifecycle
-  reset, capabilities, statusLine,
+  reset, capabilities, 
   // paths
   tempDir, tempFile, cleanup, fmtMB,
   // media

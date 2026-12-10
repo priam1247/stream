@@ -1,3 +1,5 @@
+const selections = require('../../lib/selections');
+
 /**
  * ZaFar Bot — Past Papers v6.2 (Drime Cloud storage)
  *
@@ -10,9 +12,8 @@
  * .refreshpapers                    → (owner) force a vault refresh now
  *
  * v6.2 notes (speed + lightness):
- * - Persistent vault snapshot (database/vault_snapshot.json). Cold queries
- *   serve the snapshot instantly and refresh in the background — only the
- *   very first run ever blocks on a full walk.
+ * - Persistent vault snapshot (database/vault_snapshot.json). Searches use
+ *   the saved index immediately; only a cache miss blocks on a full vault walk.
  * - Delta sync: refreshes fetch only entries with created_at >= snapshot max
  *   (usually 1–3 requests) and fall back to a full walk if counts disagree.
  * - Parallel page fetch (8 concurrent) + one shared keep-alive HTTPS agent:
@@ -31,6 +32,7 @@ const config    = require('../../config');
 const database  = require('../../lib/database');
 const { createTempFilePath, deleteTempFile, holdTemp } = require('../../lib/tempManager');
 const log = require('../../lib/logger')('paper');
+const paperAd = require('../../lib/paperAd');
 
 // ─── SUBJECT MAP ──────────────────────────────────────────────────────────────
 const SUBJECT_MAP = {
@@ -57,12 +59,11 @@ const MONTHS = [
 const WINDOW_PAGES      = 20;   // restart the window well before the ~2,500-entry API cap
 const PAGE_CONCURRENCY  = 8;    // parallel page fetches per window (measured ~5.7× win)
 const DELTA_PAGE_CAP    = 40;   // bigger delta than this → just do a full walk
-const MEM_CACHE_TTL     = 15 * 60 * 1000;       // serve memory, refresh in background
 const SNAPSHOT_MAX_AGE  = 24 * 60 * 60 * 1000;  // snapshot older → full re-walk
 const paperSearch       = require('./search');
 // No cap by default (.paper always sent every paper). Set PAPER_MAX_SEND_MB
 // only if the host truly cannot push large files.
-const MAX_SEND_BYTES    = Number(process.env.PAPER_MAX_SEND_MB || 0) * 1024 * 1024;
+const MAX_SEND_BYTES    = 0; // no size cap
 const SNAPSHOT_VERSION  = 1;
 const SNAPSHOT_PATH     = path.join(__dirname, '../../database/vault_snapshot.json');
 
@@ -168,7 +169,7 @@ const isFileRow = (r) => r.type !== 'folder' && !r.is_folder;
 
 // ─── SNAPSHOT (disk persistence) ──────────────────────────────────────────────
 // Compact tuple format: [id, hash, name, size, created_at] — ~1–2 MB for 11k files.
-const { writeRawAtomic, readJsonSafe } = require('../../lib/jsonStore');
+const { writeJsonText, readJsonSafe } = require('../../lib/jsonStore');
 
 function loadSnapshot() {
   const res = readJsonSafe(SNAPSHOT_PATH, {
@@ -191,8 +192,7 @@ function saveSnapshot(files, expected, folders) {
       return [f.id, f.hash, f.name, f.size, f.created_at];
     });
     const payload = JSON.stringify({ version: SNAPSHOT_VERSION, fetchedAt: Date.now(), expected, folders, maxTs, files: tuples });
-    writeRawAtomic(SNAPSHOT_PATH, payload);
-    try { writeRawAtomic(`${SNAPSHOT_PATH}.bak`, payload); } catch { /* non-fatal */ }
+    writeJsonText(SNAPSHOT_PATH, payload);
   } catch (e) {
     console.warn('[paper] snapshot save failed:', e.message);
   }
@@ -344,9 +344,9 @@ async function refreshVault() {
   return { files, source: 'full-walk' };
 }
 
-let _refreshing = null, _refreshCoolUntil = 0;
-// Single-flight refresh: concurrent callers (foreground query + boot timer)
-// join the same walk instead of doubling ~120 requests.
+let _refreshing = null;
+// Normal searches use the local index. Refresh only when no local index exists
+// or when the owner explicitly requests one.
 function refreshOnce() {
   if (!_refreshing) {
     _refreshing = refreshVault()
@@ -358,38 +358,21 @@ function refreshOnce() {
   }
   return _refreshing;
 }
-function backgroundRefresh() {
-  if (_refreshing || Date.now() < _refreshCoolUntil) return;
-  refreshOnce()
-    .then(({ files, source }) => {
-      log.debug(`Background refresh done (${source}, ${files.length} files)`);
-    })
-    .catch(e => {
-      console.warn('[paper] background refresh failed:', e.message);
-      _refreshCoolUntil = Date.now() + 60000; // don't hammer a failing API
-    });
-}
 
-// Serving path: memory → disk snapshot (instant + background refresh) → blocking walk.
+// Serving path: memory → disk snapshot → blocking refresh only when no cache exists.
 async function ensureVault() {
-  if (_vault && Date.now() - _vault.fetchedAt < MEM_CACHE_TTL) return _vault.files;
-  if (!_vault) {
-    const snap = loadSnapshot();
-    if (snap) {
-      indexVault(snap.files, 'snapshot');
-      backgroundRefresh();
-      return _vault.files;
-    }
-    await refreshOnce(); // true cold start: first run ever (joins any in-flight walk)
+  if (_vault) return _vault.files;
+  const snap = loadSnapshot();
+  if (snap) {
+    indexVault(snap.files, 'snapshot');
     return _vault.files;
   }
-  backgroundRefresh(); // stale memory: serve it, refresh behind the scenes
+  await refreshOnce(); // no local index exists yet
   return _vault.files;
 }
 
 async function listAllFiles(useCache = true) {
   if (!useCache) {
-    _refreshCoolUntil = 0; // explicit refresh bypasses the failure cooldown
     await refreshOnce();
     return _vault.files;
   }
@@ -404,7 +387,7 @@ async function searchFiles(courseCode, moduleNumber, year) {
   return all.filter(f => {
     const upper = f.name.toUpperCase();
     if (!upper.includes(cc)) return false;
-    if (moduleNumber && !upper.includes(String(moduleNumber).toUpperCase())) return false;
+    if (moduleNumber && parsePaper(f.name).moduleNumber !== String(moduleNumber)) return false;
     if (year && !upper.includes(String(year))) return false;
     return true;
   });
@@ -487,11 +470,14 @@ function deduplicateFiles(files, courseCode, moduleNumber) {
     if (seenIds.has(file.id)) continue;
     seenIds.add(file.id);
 
-    const fp = `size:${parseInt(file.size || 0)}`;
-    if (fp !== 'size:0' && seenContent.has(fp)) continue;
-    if (fp !== 'size:0') seenContent.add(fp);
-
     const parsedP = parsed(file);
+    // Same size alone is not proof of a duplicate (two different PDFs can be
+    // the same length); also require the same paper type and date.
+    const size = parseInt(file.size || 0);
+    const fp = `size:${size}|${parsedP.type}|${parsedP.year}|${parsedP.month}`;
+    if (size && seenContent.has(fp)) continue;
+    if (size) seenContent.add(fp);
+
     const pc = parsedP.courseCode;
 
     // Prefix-aware match: GEO matches GEOG, GEOM etc.
@@ -581,16 +567,29 @@ const agoText = (at) => {
   return days <= 0 ? 'today' : days === 1 ? 'yesterday' : `${days} days ago`;
 };
 const MAX_PAPERS_PER_QUERY = Math.max(1, Math.min(20, Number(process.env.PAPER_MAX_PER_QUERY) || 10));
+const paperDownloadConcurrency = Number(process.env.PAPER_DOWNLOAD_CONCURRENCY || MAX_PAPERS_PER_QUERY);
+const PAPER_DOWNLOAD_CONCURRENCY = Number.isFinite(paperDownloadConcurrency) && Math.floor(paperDownloadConcurrency) >= 1
+  ? Math.floor(paperDownloadConcurrency) : MAX_PAPERS_PER_QUERY;
 
 // ─── .paper COMMAND ───────────────────────────────────────────────────────────
-module.exports = {
+const paperCmd = {
   name: 'paper',
   aliases: ['papers', 'pastpaper', 'pp'],
   category: 'general',
   description: 'Search past exam papers',
   usage: '.paper <code> [module] [year]',
 
+  // StudyMW advert: every 2nd .paper in a group, sent after the command finishes.
   async execute(sock, msg, args, extra) {
+    const adDue = paperAd.tick(extra?.from);
+    try {
+      return await paperCmd._run(sock, msg, args, extra);
+    } finally {
+      if (adDue) await paperAd.send(sock, extra.from);
+    }
+  },
+
+  async _run(sock, msg, args, extra) {
     const P = config.prefix || '.';
     const telemetry = require('../../lib/telemetry');
     // The owner may resend inside the window with `--force`.
@@ -737,7 +736,8 @@ module.exports = {
         (MAX_SEND_BYTES && (file.size || 0) > MAX_SEND_BYTES ? tooLarge : allSendable).push(file);
       }
       const cappedCount = allSendable.length > MAX_PAPERS_PER_QUERY ? allSendable.length - MAX_PAPERS_PER_QUERY : 0;
-      const sendable = cappedCount > 0 ? allSendable.slice(-MAX_PAPERS_PER_QUERY) : allSendable;
+      // sortPapers() orders newest first, so the newest papers are at the front.
+      const sendable = cappedCount > 0 ? allSendable.slice(0, MAX_PAPERS_PER_QUERY) : allSendable;
 
       const statusNotes = [summary];
       if (recentlySent.length > 0) statusNotes.push(`_${recentlySent.length} already sent in this ${where} in the last ${days} days — skipped_`);
@@ -749,8 +749,8 @@ module.exports = {
         return extra.reply('❌ Matching papers exceed the file size limit.');
       }
 
-      for (let i = 0; i < sendable.length; i += 2) {
-        const chunk = sendable.slice(i, i + 2);
+      for (let i = 0; i < sendable.length; i += PAPER_DOWNLOAD_CONCURRENCY) {
+        const chunk = sendable.slice(i, i + PAPER_DOWNLOAD_CONCURRENCY);
         const jobs = await Promise.all(chunk.map(async (file) => {
           try {
             const download = await downloadFileToDisk(file);
@@ -777,7 +777,7 @@ module.exports = {
                 fileName: job.file.name,
                 mimetype: 'application/pdf',
                 ...(caption ? { caption } : {}),
-              }, { quoted: msg });
+              }, selections.quoteOpts(msg));
 
               sentIds.push(job.file.id);
               telemetry.recordDownloadSuccess('paper');
@@ -816,11 +816,20 @@ const countpapersCmd = {
   aliases: ['listpapers', 'papercount', 'vaultcount'],
   category: 'general',
   description: 'Count papers in vault',
-  usage: '.countpapers',
+  usage: '.countpapers [course-code] [module]',
 
   async execute(sock, msg, args, extra) {
     try {
       const status = await extra.status('🔍 Counting...');
+      const code = String(args?.[0] || '').trim();
+      if (code) {
+        const mod = args[1] && !isYear(args[1]) ? String(args[1]) : null;
+        const matches = deduplicateFiles(await searchFiles(code, mod, null), code, mod || '');
+        const label = [code.toUpperCase(), mod].filter(Boolean).join(' ');
+        return status.update(matches.length
+          ? `📚 *${matches.length.toLocaleString()}* paper${matches.length === 1 ? '' : 's'} for *${label}*`
+          : `📭 0 papers for *${label}*.`);
+      }
       const client = drimeClient();
       const count = await getFolderCount(
         client,
@@ -851,7 +860,6 @@ const refreshpapersCmd = {
     try {
       const status = await extra.status('🔄 Refreshing...');
       const t0 = Date.now();
-      _refreshCoolUntil = 0;
       const { files } = await refreshOnce();
       const secs = ((Date.now() - t0) / 1000).toFixed(0);
       return status.update(`✅ *${files.length.toLocaleString()}* papers (${secs}s)`);
@@ -870,8 +878,9 @@ const _setVaultFilesForTests = (files) => {
 };
 
 module.exports = [
-  Object.assign(module.exports, {
+  Object.assign(paperCmd, {
     _parsePaper: parsePaper,
+    _deduplicateFiles: deduplicateFiles,
     _browseAll: browseAll,
     _browseCode: browseCode,
     _getVaultForTests,
@@ -883,12 +892,8 @@ module.exports = [
   refreshpapersCmd,
 ];
 
-// ─── BOOT PREFETCH ────────────────────────────────────────────────────────────
-// Index any on-disk snapshot instantly at load, then refresh in the background
-// shortly after boot so the first query usually hits warm data. The timer is
-// unref'd so it never holds the process (or tests) open by itself.
+// Load the local index synchronously so commands never wait on a background refresh.
 try {
   const bootSnap = loadSnapshot();
   if (bootSnap) indexVault(bootSnap.files, 'snapshot');
-} catch (_) { /* cold start proceeds on first query */ }
-setTimeout(() => backgroundRefresh(), 5000).unref();
+} catch (_) { /* a true cold start loads on the first paper query */ }
