@@ -1,97 +1,46 @@
-# dependencies & runtime-fetched standalone binaries
+# Installed dependencies (bot root and isolated .github/deploy tooling)
 node_modules/
-bin/
 
-# Runtime state and secrets for the nested checked-in bot workspace
-the bot/.env.*
-!the bot/.env.example
-the bot/database/*.json
-the bot/database/*.bak
-the bot/database/*.corrupt*
-the bot/database/*.tmp
-the bot/database/*.sqlite
-the bot/database/*.sqlite-wal
-the bot/database/*.sqlite-shm
-the bot/database/*.sqlite.backup
-the bot/database/*.sqlite.backup.tmp-*
-the bot/database/.bot-instance.lock*
-the bot/database/*.migrated
-
-# WhatsApp credentials — never commit
-session/
-*.session/
-
-# runtime scratch (also used by the movie/series engine)
-temp/
-data/
-*.log
-
-# runtime state & vault snapshots written by the bot itself (never overwrite on deploy)
-database/*.json
-database/*.bak
-database/*.corrupt*
-database/*.tmp
-database/*.sqlite
-database/*.sqlite-wal
-database/*.sqlite-shm
-
-# local secrets
+# Local environment / secrets — deploy never uploads or deletes these
 .env
-secrets/
-cookies/
-*.wvd
-*.arl
+.env.*
+!.env.example
+/secrets/
+/cookies/
 
-# web portal build output (dashboard/)
-.next/
-dashboard/.next/
-dashboard/.data/
-dashboard/next-env.d.ts
-.vercel/
-next-env.d.ts
+# WhatsApp auth state — never commit it.
+/session/
+/sessions/
+/session*/
 
-# next.js incremental build info
-dashboard/tsconfig.tsbuildinfo
+# Media, worker spool and cache scratch
+/temp/
+/tmp/
+/bin/
+/data/
+/logs/
 
-# Python downloader (tools/downloader/) — runtime scratch and generated copies
-__pycache__/
-*.pyc
-.venv/
-venv/
-*.egg-info/
-.pytest_cache/
-.download-debug/
-/downloads/
-tools/downloader/downloads/
+# Runtime database: contains WhatsApp login keys — never commit it.
+# (The bot recreates it on first start and restores from bot.sqlite.backup
+# or the remote auth mirror when one is configured.)
+/database/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite.backup
+*.sqlite.backup.tmp-*
+*.corrupt
+*.bak
+*.migrated
+.DS_Store
 
-# generated one-file deployment copies of the Scribd panel
-tools/scribd_download_singlefile.py
-tools/downloader/scribd_download_singlefile.py
+# Scratch debug scripts and interrupted deploy temp files
+*.tmp.js
+*.deploy-tmp
 
-# Session credentials — NEVER commit these (equivalent to a password)
-cookies.txt
-*cookies*.txt
+# Cloned separately for reference (chiok999/reelbox); not part of this repo
+/reelbox/
 
-# Lambda-style scratch folder used by the bot's JS runtime (TMPDIR=./tmp)
-tmp/
-tools/troy-search/tmp/
-tools/downloader/tmp/
-tools/shooter-found.txt
-tools/downloader/shooter-found.txt
-
-# The Scribd panel lives in scribd/: the Node capture server (with the bundled
-# Chromium) and the Python file server. Runtime scratch and secrets:
-scribd/botkeep/node_modules/
-scribd/*/downloads/
-scribd/*/tmp/
-
-# Local, untracked reference snapshots fetched from third-party repos
-reference/
-
-# TypeScript incremental build cache
-*.tsbuildinfo
-
-# TanStack/Vite app generated output
-dashboard 2/.output/
-dashboard 2/.tanstack/
-dashboard 2/dist/
+# Downloaded separately for reference (supreme-Lord2/xjx); not part of this repo
+/xjx-main/
+/xjx-main.zip

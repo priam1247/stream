@@ -1,0 +1,90 @@
+name: Deploy to CoalByte
+
+# Automatic: every push/merge to main runs `CI`; when that run succeeds on main,
+# this workflow syncs the exact tested commit to CoalByte over SFTP and (when
+# COALBYTE_PANEL_URL + COALBYTE_PANEL_API_KEY are set) restarts the server.
+# Manual: Actions → Deploy to CoalByte → Run workflow (dry_run defaults to true).
+on:
+  workflow_run:
+    workflows: ['CI']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Plan only (no uploads, deletes or restart)'
+        type: boolean
+        default: true
+      force_restart:
+        description: 'Restart the panel even when no files changed'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # Serialize runs so two syncs never interleave renames; never cancel mid-upload.
+  group: coalbyte-sftp-main
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Sync bot files over SFTP
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' ||
+          (github.event.workflow_run.event == 'push' &&
+           github.event.workflow_run.conclusion == 'success' &&
+           github.event.workflow_run.head_branch == 'main' &&
+           github.event.workflow_run.head_repository.full_name == github.repository) }}
+    steps:
+      - name: Checkout tested main commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Verify commit is reachable from origin/main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor HEAD origin/main
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: .github/deploy/package-lock.json
+
+      - name: Install isolated SFTP tooling
+        run: npm ci --prefix .github/deploy --no-audit --no-fund
+
+      - name: Verify deploy guard tests before touching SFTP
+        run: node --test .github/tests/repository-safety.test.cjs .github/tests/deploy-plan.test.cjs .github/tests/loopback-sftp.test.cjs
+
+      - name: Sync bot files to CoalByte
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          FORCE_RESTART: ${{ github.event_name == 'workflow_dispatch' && inputs.force_restart || 'false' }}
+          COALBYTE_SFTP_HOST: ${{ secrets.COALBYTE_SFTP_HOST || vars.COALBYTE_SFTP_HOST }}
+          COALBYTE_SFTP_PORT: ${{ secrets.COALBYTE_SFTP_PORT || vars.COALBYTE_SFTP_PORT || '2022' }}
+          COALBYTE_SFTP_USER: ${{ secrets.COALBYTE_SFTP_USER || vars.COALBYTE_SFTP_USER }}
+          COALBYTE_SFTP_PASSWORD: ${{ secrets.COALBYTE_SFTP_PASSWORD }}
+          COALBYTE_SFTP_PATH: ${{ secrets.COALBYTE_SFTP_PATH || vars.COALBYTE_SFTP_PATH || '.' }}
+          COALBYTE_SFTP_HOST_KEY: ${{ secrets.COALBYTE_SFTP_HOST_KEY || vars.COALBYTE_SFTP_HOST_KEY }}
+          COALBYTE_PANEL_URL: ${{ secrets.COALBYTE_PANEL_URL || vars.COALBYTE_PANEL_URL }}
+          COALBYTE_PANEL_API_KEY: ${{ secrets.COALBYTE_PANEL_API_KEY }}
+          COALBYTE_SERVER_ID: ${{ secrets.COALBYTE_SERVER_ID || vars.COALBYTE_SERVER_ID || 'bb8c20c6' }}
+        run: |
+          set -eu
+          args="--require-clean"
+          if [ "$DRY_RUN" = "true" ]; then
+            args="$args --dry-run"
+          else
+            args="$args --apply"
+          fi
+          if [ "$FORCE_RESTART" = "true" ]; then
+            args="$args --force-restart"
+          fi
+          # args contains only the fixed flags assembled above.
+          node .github/deploy/sync-sftp.cjs $args
