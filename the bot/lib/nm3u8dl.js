@@ -1,9 +1,16 @@
 'use strict';
 
 /**
- * ZaFar Bot — N_m3u8DL-RE High-Speed Parallel HLS/DASH Downloader
+ * ZaFar Bot — legacy `N_m3u8DL-RE` helper (network download DISABLED).
  *
- * Manages the standalone `N_m3u8DL-RE` NativeAOT binary in `./bin/` (no root,
+ * `downloadHls()` is permanently fail-closed (`NM3U8DL_DISABLED`): a subprocess
+ * follows arbitrary playlist/key/redirect URIs without per-request DNS-pinned
+ * public-host checks. HLS runs through `engine/media/hls.js` (shared
+ * `publicFetch`) plus local-files-only ffmpeg muxing in `engine/media/download.js`.
+ * Remaining helpers (`buildArgs`, `supportedFlags`, `diagnostics`) are kept for
+ * offline tests and compatibility; boot/hot-reload no longer auto-install it.
+ *
+ * Historical notes for the standalone NativeAOT binary in `./bin/` (no root,
  * no Docker, no system package manager required) and executes multi-threaded
  * HLS/DASH segment downloads muxed straight into MP4 via the bot's verified
  * `ffmpeg` binary.

@@ -95,11 +95,12 @@ const sniffFile = (file) => sniff(headOf(file));
  * @returns {Promise<{file:string,bytes:number,contentType:string,sniff:object}>}
  */
 async function downloadToFile(url, dest, {
-  maxBytes = 300 * 1024 * 1024,
+  maxBytes = Number.MAX_SAFE_INTEGER,
   timeout = 180000,
   headers = {},
   onProgress,
   signal,
+  allowSignedHeaders = false,
 } = {}) {
   const result = await downloadPublicFile(url, dest, {
     maxBytes,
@@ -107,6 +108,7 @@ async function downloadToFile(url, dest, {
     headers,
     onProgress,
     signal,
+    allowSignedHeaders,
   });
   return { ...result, sniff: sniff(headOf(dest)) };
 }

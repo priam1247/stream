@@ -39,7 +39,33 @@ export function sniffContainer(buf) {
 }
 
 const ua = () => config.userAgent;
-const tmo = (ms) => AbortSignal.timeout(ms);
+const tmo = (ms, parent) => {
+  const timeout = AbortSignal.timeout(ms);
+  if (!parent) return timeout;
+  if (parent.aborted) return parent;
+  return AbortSignal.any([parent, timeout]);
+};
+
+/**
+ * Frame-height truth check that understands widescreen/scope masters: a real
+ * 1920×804 or 1280×534 scope encode belongs to the 1080p / 720p class even
+ * though its active picture height is smaller than 1080 / 720.
+ */
+export function heightMatches(cand = {}, width = 0, height = 0) {
+  const q = Number(cand.quality) || 0;
+  const h = Number(height) || 0;
+  const w = Number(width) || 0;
+  if (!q || !h) return true;
+  if (Math.abs(h - q) <= 240) return true;
+  const cw = Number(cand.width) || 0;
+  const ch = Number(cand.height) || 0;
+  if (ch && Math.abs(h - ch) <= 80 && (!w || (cw && Math.abs(w - cw) <= 160))) return true;
+  return w >= q * 1.5 && Math.abs((w * 9) / 16 - q) <= 240;
+}
+
+/** Only verified static open-film shorts may skip the anti-sample size floor. */
+const isTrustedShort = (cand) =>
+  cand?.provider === 'openfilms' && cand.trustedOpen === true && cand.shortFilm === true;
 
 // Some video hosts ignore Range and return an entire multi-gigabyte file with
 // status 200. Read and retain only the requested prefix, then cancel the body.
@@ -65,10 +91,10 @@ async function readPrefix(res, maxBytes) {
 }
 
 /** HEAD first, then a 1-byte ranged GET — many hosts refuse HEAD. */
-async function sizeOf(url, headers) {
+async function sizeOf(url, headers, parentSignal) {
   const h = { 'user-agent': ua(), ...headers };
   try {
-    const head = await publicFetch(url, { method: 'HEAD', headers: h, signal: tmo(config.verifyTimeoutMs), redirect: 'follow' });
+    const head = await publicFetch(url, { method: 'HEAD', headers: h, signal: tmo(config.verifyTimeoutMs, parentSignal), redirect: 'follow' });
     if (head.ok) {
       const len = Number(head.headers.get('content-length') || 0);
       if (len) return { sizeMB: len / 1048576, ok: true, type: head.headers.get('content-type') || '' };
@@ -78,7 +104,7 @@ async function sizeOf(url, headers) {
   try {
     const res = await publicFetch(url, {
       headers: { ...h, range: 'bytes=0-0' },
-      signal: tmo(config.verifyTimeoutMs), redirect: 'follow'
+      signal: tmo(config.verifyTimeoutMs, parentSignal), redirect: 'follow'
     });
     if (!res.ok && res.status !== 206) {
       try { await res.body?.cancel(); } catch { /* already closed */ }
@@ -87,20 +113,21 @@ async function sizeOf(url, headers) {
     const cr = res.headers.get('content-range');           // "bytes 0-0/1234567"
     const total = Number(String(cr || '').split('/')[1] || res.headers.get('content-length') || 0);
     try { await res.body?.cancel(); } catch {}
-    return { ok: true, sizeMB: total ? total / 1048576 : 0, type: res.headers.get('content-type') || '' };
+      return { ok: true, sizeMB: total ? total / 1048576 : 0, type: res.headers.get('content-type') || '' };
   } catch (e) {
+    if (parentSignal?.aborted) throw parentSignal.reason || e;
     return { ok: false, status: e.name === 'TimeoutError' ? 'timeout' : e.message };
   }
 }
 
-export async function probeRange(url, bytes = config.verifyBytes, headers = {}) {
+export async function probeRange(url, bytes = config.verifyBytes, headers = {}, parentSignal) {
   const ffprobe = await which('ffprobe');
   if (!ffprobe) return null;
   const limit = Math.max(1, Math.min(32 * 1048576, Math.floor(Number(bytes) || 0)));
 
   const res = await publicFetch(url, {
     headers: { ...headers, 'user-agent': ua(), range: `bytes=0-${limit - 1}` },
-    signal: tmo(config.verifyTimeoutMs), redirect: 'follow'
+    signal: tmo(config.verifyTimeoutMs, parentSignal), redirect: 'follow'
   });
   if (!res.ok && res.status !== 206) {
     try { await res.body?.cancel(); } catch { /* already closed */ }
@@ -126,10 +153,10 @@ export async function probeRange(url, bytes = config.verifyBytes, headers = {}) 
 }
 
 // download just the first 512 bytes and identify the container
-export async function sniffRemote(url, headers = {}) {
+export async function sniffRemote(url, headers = {}, parentSignal) {
   const res = await publicFetch(url, {
     headers: { ...headers, 'user-agent': ua(), range: 'bytes=0-511' },
-    signal: tmo(config.verifyTimeoutMs), redirect: 'follow'
+    signal: tmo(config.verifyTimeoutMs, parentSignal), redirect: 'follow'
   });
   if (!res.ok && res.status !== 206) {
     try { await res.body?.cancel(); } catch { /* already closed */ }
@@ -141,12 +168,12 @@ export async function sniffRemote(url, headers = {}) {
 }
 
 /** HLS: confirm the manifest is real and still alive. */
-async function verifyHls(cand) {
+async function verifyHls(cand, parentSignal) {
   // HLS no longer needs ffmpeg (engine/media/hls.js downloads the segments
   // itself), so a live manifest is all we check.
   const res = await fetchManifest(cand.url, {
     headers: { ...cand.headers, 'user-agent': ua() },
-    signal: tmo(config.verifyTimeoutMs),
+    signal: tmo(config.verifyTimeoutMs, parentSignal),
   });
   if (!res.ok) {
     try { await res.body?.cancel(); } catch { /* already closed */ }
@@ -163,29 +190,40 @@ async function verifyHls(cand) {
 export async function verify(cand, opts = {}) {
   const url = cand.url;
   if (!url) throw new Error('no url');
+  if (opts.signal?.aborted) throw opts.signal.reason || Object.assign(new Error('aborted'), { code: 'ABORTED' });
 
-  if (cand.kind === 'hls') return verifyHls(cand);
+  if (cand.kind === 'hls') return verifyHls(cand, opts.signal);
 
   const headers = cand.headers || {};
-  const probe = await sizeOf(url, headers);
+  const probe = await sizeOf(url, headers, opts.signal);
 
   if (!probe.ok) {
+    if (opts.signal?.aborted) throw opts.signal.reason || Object.assign(new Error('aborted'), { code: 'ABORTED' });
     if (/text\/html/i.test(probe.type || '')) throw new Error('link returned a web page, not a video');
     throw new Error(`dead link ${probe.status ?? 'unreachable'}`);
   }
 
   let sizeMB = probe.sizeMB || cand.sizeMB || 0;
 
-  if (sizeMB && sizeMB < config.minSampleMB) {
+  if (!isTrustedShort(cand) && sizeMB && sizeMB < config.minSampleMB) {
     metrics.bump('verify.fail');
     throw new Error(`too small (${sizeMB.toFixed(0)}MB) — likely a sample`);
   }
-  // Use the same rounded byte ceiling as HTTP/HLS downloads, rather than the
-  // unrelated WhatsApp send limit or a looser verification-only allowance.
-  const maxBytes = Math.round(config.maxDownloadMB * config.downloadCapFactor * 1048576);
+  // Use the tighter of the configured global cap and any positive per-call cap
+  // (0 = uncapped when no global cap is set), with the same rounded byte ceiling
+  // as HTTP/HLS downloads rather than the unrelated WhatsApp send limit.
+  const globalCapMB = Number(config.maxDownloadMB) > 0 ? Number(config.maxDownloadMB) : 0;
+  const localCapMB = Number(opts.maxMB) > 0 && Number.isFinite(Number(opts.maxMB)) ? Number(opts.maxMB) : 0;
+  const effCapMB = globalCapMB > 0
+    ? (localCapMB > 0 ? Math.min(globalCapMB, localCapMB) : globalCapMB)
+    : localCapMB;
+  const maxBytes = Math.round(effCapMB * config.downloadCapFactor * 1048576);
   if (maxBytes > 0 && sizeMB && sizeMB * 1048576 > maxBytes) {
     metrics.bump('verify.fail');
-    throw new Error(`too big (${sizeMB.toFixed(0)}MB, cap ${(maxBytes / 1048576).toFixed(2)}MB)`);
+    throw Object.assign(
+      new Error(`too big (${sizeMB.toFixed(0)}MB, cap ${(maxBytes / 1048576).toFixed(2)}MB)`),
+      { code: 'TOO_BIG' },
+    );
   }
 
   // quality truth-check (only when ffprobe exists)
@@ -193,16 +231,17 @@ export async function verify(cand, opts = {}) {
     const ffprobe = await which('ffprobe');
     if (ffprobe) {
       try {
-        const p = await probeRange(url, config.verifyBytes, headers);
-        const h = p?.streams?.[0]?.height;
-        if (h && Math.abs(h - cand.quality) > 240) {
+        const p = await probeRange(url, config.verifyBytes, headers, opts.signal);
+        const st = p?.streams?.[0] || {};
+        if (st.height && !heightMatches(cand, st.width, st.height)) {
           metrics.bump('verify.fail');
-          throw new Error(`quality mismatch: labelled ${cand.quality}p, actually ${h}p`);
+          throw new Error(`quality mismatch: labelled ${cand.quality}p, actually ${st.height}p`);
         }
         metrics.bump('verify.ok');
-        emit(EVENTS.VERIFY_OK, { provider: cand.provider || 'unknown', height: h });
+        emit(EVENTS.VERIFY_OK, { provider: cand.provider || 'unknown', height: st.height });
         return { url, sizeMB, probe: p, verified: true, headers };
       } catch (e) {
+        if (opts.signal?.aborted) throw opts.signal.reason || e;
         if (/mismatch|small|too big/.test(e.message)) throw e;
         // probe inconclusive → fall through to the magic-byte check
       }
@@ -210,7 +249,7 @@ export async function verify(cand, opts = {}) {
   }
 
   // magic bytes prove it is a real video file and not an HTML error page
-  const container = await sniffRemote(url, headers).catch(() => undefined);
+  const container = await sniffRemote(url, headers, opts.signal).catch(() => undefined);
   if (container === null || (container === undefined && sizeMB > 0 && /text\/html/i.test(probe.type || ''))) {
     metrics.bump('verify.fail');
     throw new Error('unrecognized container (not mp4/mkv/webm/avi/ts)');

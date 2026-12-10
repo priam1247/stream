@@ -1,8 +1,11 @@
 const engine = require('../../lib/movies/adapter');
 const telemetry = require('../../lib/telemetry');
 
+// Fallback only: registry.table() already supplies canonical `rank` from
+// engine/core/reliability.js. Kept in lockstep by test-movies-phase2.js.
 const RELIABILITY_ORDER = [
   'moviebox',
+  'openfilms',
   'vidsrc',
   'vaplayer',
   'yts',
@@ -15,8 +18,10 @@ const RELIABILITY_ORDER = [
   'apibay',
 ];
 
-const rankOf = (id) => {
-  const idx = RELIABILITY_ORDER.indexOf(String(id || '').toLowerCase());
+const rankOf = (row) => {
+  const canonical = Number(row?.rank);
+  if (Number.isFinite(canonical) && canonical > 0) return canonical - 1;
+  const idx = RELIABILITY_ORDER.indexOf(String(row?.id || '').toLowerCase());
   return idx === -1 ? 999 : idx;
 };
 
@@ -43,7 +48,7 @@ const providersCommand = {
       const sorted = [...rows].sort((a, b) => {
         const healthDiff = stateScore(a.state) - stateScore(b.state);
         if (healthDiff !== 0) return healthDiff;
-        const rDiff = rankOf(a.id) - rankOf(b.id);
+        const rDiff = rankOf(a) - rankOf(b);
         if (rDiff !== 0) return rDiff;
         return Number(b.trust || 1) - Number(a.trust || 1);
       });
@@ -75,22 +80,18 @@ const statusCommand = {
       const minutes = Math.floor((stats.uptimeMs || 0) / 60000);
       const { tempUsage } = require('../../lib/cleanup');
       const { inspectDisk } = require('../../lib/diskSpace');
-      const nm3u8dl = require('../../lib/nm3u8dl');
       const getFfmpeg = require('../../lib/ffmpeg');
       const tempMB = tempUsage() / 1048576;
       const d = inspectDisk();
       const t = telemetry.snapshot();
-      const reDiag = nm3u8dl.diagnostics();
-      const hlsLabel = reDiag.available
-        ? `N_m3u8DL-RE (${reDiag.threads}t)`
-        : getFfmpeg.works() ? 'ffmpeg' : 'native';
+      const hlsLabel = getFfmpeg.works() ? 'native + local mux' : 'native';
 
       const text = [
         '📊 *Engine*',
         `Uptime: ${minutes}m`,
         `Downloads: ${q.running} active`,
         `HLS: ${hlsLabel}`,
-        `Disk: ${d.folderUsedMB.toFixed(0)} / ${d.budgetMB} MB`,
+        `Disk: ${d.budgetMB > 0 ? `${d.folderUsedMB.toFixed(0)} / ${d.budgetMB} MB` : `${d.folderUsedMB.toFixed(0)} MB used · ${d.effectiveFreeMB != null && Number.isFinite(d.effectiveFreeMB) ? `${(d.effectiveFreeMB / 1024).toFixed(1)} GB free` : 'no cap'}`}`,
         `Temp: ${tempMB.toFixed(1)} MB`,
         `Completed: ${t.downloadsSuccess} ok · ${t.failedTotal} failed`,
       ].join('\n');

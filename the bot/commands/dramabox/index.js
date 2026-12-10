@@ -10,10 +10,16 @@ const config = require('../../config');
 const dramabox = require('./source');
 const selections = require('../../lib/selections');
 const { downloadPublicFile } = require('../../lib/publicMediaDownload');
+const diskSpace = require('../../lib/diskSpace');
 const { getTempDir, deleteTempFile, holdTemp } = require('../../lib/tempManager');
 const log = require('../../lib/logger')('dramabox');
 
-const MAX_EPISODE_MB = 2000; // WhatsApp 2 GB file limit
+// Optional per-episode ceiling in MB; 0 (default) = no bot-imposed size cap.
+const MAX_EPISODE_MB = (() => {
+  const n = Number(process.env.DRAMABOX_MAX_MB);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+})();
+const MAX_EPISODE_BYTES = MAX_EPISODE_MB > 0 ? Math.min(Number.MAX_SAFE_INTEGER, Math.round(MAX_EPISODE_MB * 1024 * 1024)) : Number.MAX_SAFE_INTEGER;
 const AS_DOCUMENT_ABOVE = 64 * 1024 * 1024; // WhatsApp plays inline videos up to ~64 MB reliably
 const DOWNLOAD_TIMEOUT_MS = 15 * 60 * 1000;
 
@@ -76,9 +82,18 @@ async function deliverEpisode(sock, msg, extra, { bookId, episode, title = '' })
 
   const file = path.join(getTempDir(), `drama_${bookId}_${stream.episode}_${Date.now().toString(36)}.mp4`);
   const release = holdTemp(path.basename(file));
+  // Working reservation (shrinks automatically as bytes land): real free-space
+  // protection without imposing any artificial episode size ceiling.
+  const reserveMB = MAX_EPISODE_MB > 0 ? Math.max(200, MAX_EPISODE_MB) : 200;
+  let reservation = null;
   try {
+    reservation = diskSpace.reserveSpace(getTempDir(), reserveMB, {
+      label: `dramabox:${bookId}:${stream.episode}`,
+      tagDir: path.dirname(file),
+      tagPrefix: path.basename(file, path.extname(file)),
+    });
     const { bytes } = await downloadPublicFile(stream.url, file, {
-      maxBytes: MAX_EPISODE_MB * 1024 * 1024,
+      maxBytes: MAX_EPISODE_BYTES,
       timeoutMs: DOWNLOAD_TIMEOUT_MS,
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' },
     });
@@ -94,12 +109,14 @@ async function deliverEpisode(sock, msg, extra, { bookId, episode, title = '' })
     try { await sock.sendMessage(chatId, { react: { text: '✅', key: msg.key } }); } catch { /* best effort */ }
   } catch (error) {
     log.warn(`download failed (${error?.code || 'FAILED'})`);
-    const why = error?.code === 'TOO_BIG' ? `it is larger than ${MAX_EPISODE_MB} MB`
+    const why = error?.code === 'TOO_BIG'
+      ? (MAX_EPISODE_MB > 0 ? `it is larger than ${MAX_EPISODE_MB} MB` : 'it exceeds the transfer limit')
       : error?.code === 'MEDIA_RATE_LIMIT' ? 'DramaBox is busy right now'
-        : (error?.code === 'ENOSPC' || error?.code === 'EDQUOT') ? 'the server is out of disk space'
+        : (error?.code === 'ENOSPC' || error?.code === 'EDQUOT' || error?.code === 'NOT_ENOUGH_DISK') ? 'the server is out of disk space'
           : 'the download failed';
     await reply(sock, msg, extra, `❌ Could not send episode ${stream.episode} (${why}). Please try again later.`);
   } finally {
+    reservation?.release();
     release();
     if (fs.existsSync(file)) deleteTempFile(file);
   }

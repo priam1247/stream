@@ -59,6 +59,12 @@ function recordStart(id) {
   if (h && h.state !== 'closed') h.probes++;
 }
 
+/** Caller cancelled / superseded by a faster mirror: release probe slot, no penalty. */
+function recordCancel(id) {
+  const h = health.get(id);
+  if (h && h.state !== 'closed') h.probes = Math.max(0, h.probes - 1);
+}
+
 function recordWin(id, ms) {
   const h = health.get(id); if (!h) return;
   h.wins++; h.total++; h.fails = 0; h.lastOk = Date.now();
@@ -131,5 +137,5 @@ function table() {
 
 export const get = (id) => providers.find(p => p.id === id);
 
-export default { Provider, register, get, isLive, recordStart, recordWin, recordFail, trustOf, liveProviders, table, providers, canProbe };
-export { register, isLive, recordStart, recordWin, recordFail, trustOf, liveProviders, table, providers, canProbe };
+export default { Provider, register, get, isLive, recordStart, recordCancel, recordWin, recordFail, trustOf, liveProviders, table, providers, canProbe };
+export { register, isLive, recordStart, recordCancel, recordWin, recordFail, trustOf, liveProviders, table, providers, canProbe };

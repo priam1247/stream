@@ -34,10 +34,10 @@ export async function ffmpegPath() {
 }
 
 /**
- * High-speed parallel HLS/DASH download through `N_m3u8DL-RE` + `ffmpeg` muxing.
- * Re-throws hard stops (`TOO_BIG`, `ABORTED`) so callers do not retry an
- * oversized or cancelled transfer; returns `null` when unavailable or failed so
- * `hlsToFile` can fall back cleanly to `ffmpeg` / `downloadHlsNative`.
+ * Legacy host bridge to `N_m3u8DL-RE`. Kept for interface compatibility only:
+ * the host throws (`NM3U8DL_SKIPPED` / `NM3U8DL_DISABLED`) because remote-URI
+ * subprocess HLS cannot enforce per-hop DNS-pinned SSRF checks. `hlsToFile`
+ * always uses `downloadHlsNative` (+ local-files-only ffmpeg muxing).
  */
 export async function hlsDownload(url, dest, opts = {}) {
   const h = await host();

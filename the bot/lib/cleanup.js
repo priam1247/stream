@@ -28,6 +28,7 @@ const PARTIAL_NAME = /(\.(part|ytdl|tmp|f\d+\.[a-z0-9]+)$|\.(part|ytdl)-Frag)/i;
 const STAMPED_JOB = /^(?:ytv|song|aud|dl|fb|paper|conv|audio|video|url|mp3|it|sticker|movie_sub|series_sub)_\d{10,}_[a-z0-9]+(?:[._-]|$)/i;
 const MOVIE_JOB = /^movie_.+\.[a-f0-9]{16}\./i;
 const HLS_JOB = /^\.nm3u8_\d{10,}_[a-z0-9]+$/i;
+const NATIVE_HLS_DIR = /\.hls-[A-Za-z0-9]{6}$/;
 const DRAMABOX_JOB = /^drama_\d{5,20}_\d{1,4}_[a-z0-9]+\.mp4$/i;
 const WORKER_SPOOL = /^wk_\d+_[a-z0-9]+_(?:video|image|audio|document|sticker)$/i;
 const VIEWONCE_JOB = /^viewonce_[a-z0-9]+_[a-z0-9]+\.(?:jpg|mp4|ogg|m4a|mp3|wav|audio)$/i;
@@ -122,12 +123,13 @@ function sweepBootPartials(dir = null) {
       }
     }
 
-    // Remove empty `.nm3u8_*` staging folders left behind by interrupted jobs
+    // Remove empty `.nm3u8_*` / native `.hls-*` staging folders left behind by
+    // interrupted jobs (native `${stem}.hls-XXXXXX` parts were unlinked above).
     for (const parent of [tempDir, moviesSubdir]) {
       let entries = [];
       try { entries = fs.readdirSync(parent, { withFileTypes: true }); } catch { continue; }
       for (const e of entries) {
-        if (!e.isDirectory() || !(HLS_JOB.test(e.name) || (MOVIE_JOB.test(e.name) && e.name.endsWith('.parts')))) continue;
+        if (!e.isDirectory() || !(HLS_JOB.test(e.name) || (MOVIE_JOB.test(e.name) && (e.name.endsWith('.parts') || NATIVE_HLS_DIR.test(e.name))))) continue;
         const full = path.join(parent, e.name);
         pruneEmpty(full);
       }

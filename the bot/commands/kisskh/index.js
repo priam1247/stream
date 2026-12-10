@@ -72,7 +72,8 @@ async function fetchEpisode(sock, msg, chatId, show, ep) {
     const saved = await engine.download({ ...src, quality }, dest);
     file = (saved && saved.file) || dest;
     const sizeMB = fs.statSync(file).size / 1048576;
-    if (sizeMB > host.maxDownloadMB()) {
+    const capMB = host.maxDownloadMB();
+    if (capMB > 0 && sizeMB > capMB) {
       throw Object.assign(new Error(`file is ${Math.round(sizeMB)} MB`), { code: 'TOO_BIG', sizeMB });
     }
     // A source's subtitle count can be absent or stale, so check each episode.
@@ -98,7 +99,7 @@ async function fetchEpisode(sock, msg, chatId, show, ep) {
               tagPrefix: path.basename(muxedFile, '.mp4'),
             });
             await muxSubtitle({ ffmpeg, input: file, subtitle: subtitleFile, output: muxedFile });
-            if (fs.statSync(muxedFile).size / 1048576 > host.maxDownloadMB()) {
+            if (capMB > 0 && fs.statSync(muxedFile).size / 1048576 > capMB) {
               throw new Error('subtitled output exceeds download cap');
             }
             embedded = true;

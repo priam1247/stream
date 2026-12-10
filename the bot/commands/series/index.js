@@ -21,6 +21,7 @@ const host = require('../../lib/movies/host');
 const { getTempDir, createTempFilePath, deleteTempFile, holdTemp } = require('../../lib/tempManager');
 const diskSpace = require('../../lib/diskSpace');
 const { safeErrorMessage } = require('../../lib/userErrors');
+const { shouldStopFailover, failedCandidateKey, creditLine } = require('../../lib/movies/failover');
 const logger = require('../../lib/logger');
 const log = logger('series');
 
@@ -302,7 +303,11 @@ async function askQuality(sock, msg, extra, meta, job) {
   }
 
   if (!options.length) return deliver(sock, msg, extra, meta, job);
-  if (options.length === 1) { job.quality = options[0].quality; return deliver(sock, msg, extra, meta, job); }
+  if (options.length === 1) {
+    job.quality = options[0].quality;
+    job.option = options[0];
+    return deliver(sock, msg, extra, meta, job);
+  }
 
   const ids = options.map((o) => `q${o.quality}`);
   const items = options.map((o) => ({ ...o, meta }));
@@ -334,6 +339,7 @@ async function askQuality(sock, msg, extra, meta, job) {
     ttlMs: 5 * 60 * 1000,
     run: (sock2, msg2, extra2, item) => {
       job.quality = item.quality;
+      job.option = item;
       return deliver(sock2, msg2, extra2, meta, job);
     },
   });
@@ -369,7 +375,7 @@ async function sendEpisode(sock, msg, chatId, file, meta, season, episode, quali
   const note = res.downgraded ? ` _(no ${quality}p — ${shownQuality}p)_` : '';
   const caption =
     `📺 *${meta.title}* ${tag}\n` +
-    `${(stat.size / 1048576).toFixed(0)} MB · ${shownQuality}p${note}`;
+    `${(stat.size / 1048576).toFixed(0)} MB · ${shownQuality}p${note}${creditLine(res)}`;
 
   await host.deliver(sock, chatId, msg, {
     file,
@@ -407,10 +413,10 @@ async function deliverSeasonPack(sock, msg, extra, meta, job, { exclude = [] } =
       if (MOVIES().dryRun) return { res: resolved, file: null };
 
       const sizeMB = Number(resolved.sizeMB) || 0;
-      const maxMB = MOVIES().maxSendMB || 2000;
+      const maxMB = host.maxSendMB();
 
-      // packs are usually 5–40 GB: hand over the link instead of downloading
-      if (resolved.kind !== 'cache' && sizeMB > maxMB) {
+      // When an explicit send ceiling is configured, large packs hand over the link.
+      if (maxMB > 0 && resolved.kind !== 'cache' && sizeMB > maxMB) {
         return { res: resolved, file: null, sizeMB };
       }
 
@@ -454,7 +460,7 @@ async function deliverSeasonPack(sock, msg, extra, meta, job, { exclude = [] } =
       await react('🔗');
       return say(
         `📦 *${meta.title}* S${pad(season)} pack${sizeMB ? ` — ${sizeMB.toFixed(0)} MB` : ''}\n` +
-        `${sizeMB > maxMB ? `_too large to download (cap ${maxMB} MB)_\n` : ''}🔗 ${res.url}`
+        `${maxMB > 0 && sizeMB > maxMB ? `_over the ${maxMB} MB send limit_\n` : ''}🔗 ${res.url}`
       );
     }
 
@@ -484,30 +490,32 @@ async function deliverSeasonPack(sock, msg, extra, meta, job, { exclude = [] } =
 }
 
 /**
- * Resolve + download one episode, retrying with the failed provider excluded.
- * MovieBox is always tried first; fallback providers run only if MovieBox has
- * no series result or no playable episode link.
+ * Resolve + download one episode, skipping only the failed candidate (so a dead
+ * CDN object does not bench the rest of MovieBox or another provider) and using
+ * the quality picker's candidates for the probed episode first.
  */
-async function fetchEpisodeSource(meta, season, ep, quality, attempts = 3, { initialExclude = [] } = {}) {
+async function fetchEpisodeSource(meta, season, ep, quality, attempts = 4, { initialExclude = [], option = null } = {}) {
   const exclude = [...initialExclude];
+  const skipCandidates = [];
   let lastErr = null;
 
   for (let i = 0; i < attempts; i++) {
     const resolved = await engine.resolveEpisode({
       item: meta, tmdbId: meta.tmdbId, title: meta.title, year: meta.year,
-      season, episode: ep, quality, exclude,
+      season, episode: ep, quality, exclude, option, skipCandidates,
     });
 
     if (MOVIES().dryRun) return { res: resolved, file: null };
 
     const maxMB = host.maxDownloadMB();
-    if (resolved.sizeMB && resolved.sizeMB > maxMB) return { res: resolved, tooLarge: resolved.sizeMB };
+    if (maxMB > 0 && resolved.sizeMB && resolved.sizeMB > maxMB) return { res: resolved, tooLarge: resolved.sizeMB, capMB: maxMB };
 
     if (resolved.kind === 'cache' && resolved.file && fs.existsSync(resolved.file)) {
       return { res: resolved, file: resolved.file };
     }
 
-    const dest = await engine.targetFile(meta.title, meta.year, quality, season, ep);
+    const targetQuality = resolved.quality || option?.quality || quality;
+    const dest = await engine.targetFile(meta.title, meta.year, targetQuality, season, ep);
     let downloadedFile = dest;
     const reservation = diskSpace.reserveMovieSpace(getTempDir(), resolved.sizeMB, MOVIES(), {
       label: `episode:${meta.title}:S${pad(season)}E${pad(ep)}`,
@@ -528,11 +536,14 @@ async function fetchEpisodeSource(meta, season, ep, quality, attempts = 3, { ini
       reservation.release();
       releaseHold();
       lastErr = e;
-      log.warn(`${meta.title} S${pad(season)}E${pad(ep)} · ${resolved.provider} download failed · ${e.message}`);
-      exclude.push(resolved.provider);
-      for (const f of new Set([downloadedFile, dest, dest.replace(/\.(mp4|mkv|ts|m4v)$/i, '') + '.ts'])) {
+      log.warn(`${meta.title} S${pad(season)}E${pad(ep)} · ${resolved.provider} download failed · ${e.code || 'FAIL'} · ${e.message}`);
+      for (const f of new Set([downloadedFile, dest, dest.replace(/\.(mp4|mkv|ts|m4v|mov)$/i, '') + '.ts'])) {
         try { fs.rmSync(f, { force: true }); } catch { /* ignore */ }
       }
+      if (shouldStopFailover(e)) throw e;
+      const key = failedCandidateKey(resolved);
+      if (key) skipCandidates.push(key);
+      else if (resolved.provider && !exclude.includes(resolved.provider)) exclude.push(resolved.provider);
       if (i + 1 >= attempts) break;
     }
   }
@@ -576,13 +587,16 @@ async function deliver(sock, msg, extra, meta, job) {
       prefetchedFirst = await engine.enqueue(
         chatId,
         `${meta.title} S${pad(season)}E${pad(firstEp)}`,
-        () => fetchEpisodeSource(meta, season, firstEp, job.quality, 1, {
+        () => fetchEpisodeSource(meta, season, firstEp, job.quality, 2, {
           initialExclude: NON_MOVIEBOX_PROVIDERS,
+          // qualityOptions() probed `job.from || 1`; an episode guide starting at
+          // E02+ needs its own resolve, not E01's candidates.
+          option: firstEp === (job.from || 1) ? (job.option || null) : null,
         }),
         { timeoutMs: MOVIES().jobTimeoutMs },
       );
     } catch (e) {
-      if (e.code === 'NOT_ENOUGH_DISK') {
+      if (e.code === 'NOT_ENOUGH_DISK' || e.code === 'NOT_ENOUGH_MEMORY') {
         await react('❌');
         return say(safeErrorMessage(e, { isOwner: Boolean(extra?.isOwner) }));
       }
@@ -618,6 +632,9 @@ async function deliver(sock, msg, extra, meta, job) {
 
   let sent = 0;
   const failures = [];
+  // qualityOptions() probed this single episode only — never hand its episode
+  // candidates to E02+ in a batch.
+  const probedEpisode = job.pack ? (episodes[0] || 1) : Math.max(1, job.from || 1);
 
   for (let idx = 0; idx < episodes.length; idx++) {
     const ep = episodes[idx];
@@ -631,7 +648,9 @@ async function deliver(sock, msg, extra, meta, job) {
         : await engine.enqueue(
           chatId,
           `${meta.title} ${tag}`,
-          () => fetchEpisodeSource(meta, season, ep, job.quality),
+          () => fetchEpisodeSource(meta, season, ep, job.quality, 4, {
+            option: ep === probedEpisode ? (job.option || null) : null,
+          }),
           { timeoutMs: MOVIES().jobTimeoutMs },
         );
 
@@ -647,7 +666,10 @@ async function deliver(sock, msg, extra, meta, job) {
       }
 
       if (done.tooLarge) {
-        await say(`📦 *${tag}* is ${done.tooLarge.toFixed(0)} MB — over the ${host.maxDownloadMB()} MB download cap`);
+        const limit = Number(done.capMB ?? host.maxDownloadMB()) || 0;
+        await say(limit > 0
+          ? `📦 *${tag}* is ${done.tooLarge.toFixed(0)} MB — over the ${limit} MB download cap`
+          : `📦 *${tag}* (${done.tooLarge.toFixed(0)} MB) is larger than the allowed transfer limit`);
         failures.push(`${tag}: too large`);
         continue;
       }
@@ -664,7 +686,11 @@ async function deliver(sock, msg, extra, meta, job) {
       log.error(`${meta.title} ${tag} · ${e.code || 'FAIL'} · ${e.message}`);
       const reason = e.code === 'NOT_ENOUGH_DISK'
         ? 'server storage busy'
-        : (e.code === 'SHORT' ? 'only trailer/clip available' : 'no playable source');
+        : e.code === 'SHORT'
+          ? 'only trailer/clip available'
+          : e.code === 'TOO_BIG'
+            ? 'larger than the transfer limit'
+            : 'no playable source';
       failures.push(`${tag}: ${reason}`);
     } finally {
       if (epFile) await host.release(epFile).catch(() => false);

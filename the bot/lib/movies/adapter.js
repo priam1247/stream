@@ -177,9 +177,9 @@ module.exports = {
    * @returns {Promise<{file:string, language:string}|null>}
    */
 
-  async subtitles(meta, { season = null, episode = null, lang = 'en', dest = null } = {}) {
+  async subtitles(meta, { season = null, episode = null, lang = 'en', dest = null, signal } = {}) {
     const { subtitles } = await load();
-    return subtitles(meta, { season, episode, lang, dest });
+    return subtitles(meta, { season, episode, lang, dest, signal });
   },
 
   async movieDetails(tmdbId) {
@@ -235,6 +235,15 @@ module.exports = {
     const { resolveSeason } = await load();
     return resolveSeason(opts);
   },
+  /** Resolve an explicit ranked candidate list (e.g. from qualityOptions). */
+  async resolveCandidates(cands, opts) {
+    const { resolver } = await load();
+    return resolver.resolveCandidates(cands, opts);
+  },
+  async candidateKey(cand) {
+    const { resolver } = await load();
+    return resolver.candidateKey(cand);
+  },
 
   // ── files ───────────────────────────────────────────────────────────────
   /** boot the engine once, without installing process-wide signal handlers */
@@ -248,10 +257,10 @@ module.exports = {
   },
   /** stream a resolved source to disk (stall guard + resume + retries) */
   /** @returns {Promise<{bytes:number, file:string}>} file = what actually landed on disk */
-  async download(res, file, onProgress) {
+  async download(res, file, onProgress, opts = {}) {
     await load();
     const { download } = await import(pathToFileURL(path.join(ENGINE, 'media', 'downloader.js')).href);
-    return download(res, file, onProgress);
+    return download(res, file, onProgress, opts);
   },
 
   /** Track a movie job without delaying other requests. */

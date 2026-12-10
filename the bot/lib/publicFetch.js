@@ -20,7 +20,9 @@ async function publicFetch(initialUrl, options = {}, fetchImpl) {
   // and DNS-pinning checks below.
   const validate = (value) => {
     if (!allowPrivateHosts) return safeUrl(value);
-    const parsed = new URL(String(value));
+    let parsed;
+    try { parsed = new URL(String(value)); }
+    catch { throw Object.assign(new Error('Unsafe media URL'), { code: 'UNSAFE_SOURCE' }); }
     if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
       throw Object.assign(new Error('Unsafe media URL'), { code: 'UNSAFE_SOURCE' });
     }
@@ -45,9 +47,12 @@ async function publicFetch(initialUrl, options = {}, fetchImpl) {
     if (!location || hop === maxRedirects) {
       throw Object.assign(new Error('Public media redirect limit reached'), { code: 'UNSAFE_SOURCE' });
     }
-    const next = validate(new URL(location, current).href);
+    let nextHref;
+    try { nextHref = new URL(location, current).href; }
+    catch { throw Object.assign(new Error('Unsafe media redirect'), { code: 'UNSAFE_SOURCE' }); }
+    const next = validate(nextHref);
     if (next.origin !== current.origin) {
-      for (const name of ['authorization', 'cookie', 'proxy-authorization']) headers.delete(name);
+      for (const name of ['authorization', 'cookie', 'proxy-authorization', 'x-sign-header']) headers.delete(name);
     }
     current = next;
   }

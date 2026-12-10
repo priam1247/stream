@@ -37,10 +37,15 @@ const displayName = (raw, fallback) => {
   const value = String(raw || '').trim();
   return value && !/zafar|\bbot\b/i.test(value) ? value : fallback;
 };
-// WhatsApp documents cap at 2 GB: that is the download ceiling too.
-// Download size cap = WhatsApp's 2 GB file limit.
-const UNLIMITED_MB = 2000; // WhatsApp max file size (2 GB)
-const movieCapDefault = UNLIMITED_MB;
+// Media size limits are opt-in: 0 (or unset) means NO bot-imposed size cap.
+// Real disk free space (statfs + per-job reservations + MIN_FREE_MB) and the
+// receiving transport's own response govern transfers, not a hardcoded 2 GB
+// number carried over from a smaller panel.
+const capMB = (value, fallback = 0) => {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
 
 module.exports = {
   // No built-in owner or admins: both come only from the private environment.
@@ -74,7 +79,7 @@ module.exports = {
 
   // ─── Shared media limits and music-source delivery settings ───────────────
   song: {
-    maxMB: UNLIMITED_MB,
+    maxMB: capMB(env.SONG_MAX_MB, 0), // 0 = no bot size cap
     maxMinutes: 0,   // 0 = no length limit
     // 'document' preserves the filename; 'audio' sends a playable audio bubble.
     sendAs: env.SONG_SEND_AS || 'document',
@@ -82,8 +87,7 @@ module.exports = {
   video: {
     // Local/catalog video commands keep 720p; XJX's .video command uses 480p.
     defaultQuality: 720,
-    // WhatsApp documents top out at 2 GB; anything over 50 MB goes as a document.
-    maxMB: UNLIMITED_MB,
+    maxMB: capMB(env.VIDEO_MAX_MB, 0), // 0 = no bot size cap
     maxMinutes: 0,   // 0 = no length limit
   },
   media: {
@@ -91,12 +95,13 @@ module.exports = {
     diskCopyMultiplier: Number(env.MEDIA_DISK_COPY_MULTIPLIER ?? 1.2),
     diskCopyOverheadMB: Number(env.MEDIA_DISK_COPY_OVERHEAD_MB ?? 300),
   },
-  // ─── Disk guard (bot folder quota vs shared host disk) ───────────────────
-  // Counts the bot's own folder against ~9 GB by default (for a 10 GB plan)
-  // instead of trusting statfs, which often reports the whole host node.
+  // ─── Disk guard (optional folder quota + real statfs free space) ──────────
+  // budgetMB = 0 (default): no hardcoded folder quota; requireFreeSpace still
+  // enforces statfs free space minus active reservations. Set DISK_BUDGET_MB
+  // only when a panel hides the container quota behind host-node statfs.
   disk: {
-    budgetMB: Number(env.DISK_BUDGET_MB ?? 9000),
-    tempMaxMB: Number(env.TEMP_MAX_MB ?? 2048),
+    budgetMB: capMB(env.DISK_BUDGET_MB, 0),
+    tempMaxMB: capMB(env.TEMP_MAX_MB, 2048),
   },
   // Reject immediately if memory is critically low; commands never queue.
   queue: {
@@ -151,11 +156,9 @@ module.exports = {
     hlsRetries: Math.max(1, Math.min(20, Number(env.NM3U8DL_RETRIES || 10))),
 
     defaultQuality: Number(env.MOVIE_QUALITY || 720),
-    // WhatsApp send ceiling (used by the engine's own ranking) …
-    maxSendMB: movieCapDefault,
-    // … and the download cap. Above maxSendMB files are still sent: the bot
-    // puts anything bigger than drimeThresholdMB on Drime and posts the link.
-    maxDownloadMB: movieCapDefault,
+    // Optional ranking hint / transfer ceiling in MB; 0 = no bot-imposed cap.
+    maxSendMB: capMB(env.MOVIE_MAX_SEND_MB ?? env.MAX_SEND_MB, 0),
+    maxDownloadMB: capMB(env.MOVIE_MAX_DOWNLOAD_MB ?? env.MAX_DOWNLOAD_MB, 0),
     minFreeMB: Number(env.MOVIE_MIN_FREE_MB || 800),  // refuse a download below this
     diskSizeMultiplier: Number(env.MOVIE_DISK_SIZE_MULTIPLIER ?? 1.5),
     diskOverheadMB: Number(env.MOVIE_DISK_OVERHEAD_MB ?? 400),

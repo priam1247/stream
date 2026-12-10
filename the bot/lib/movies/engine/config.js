@@ -27,6 +27,11 @@ function loadDotEnv(file = '.env') {
 loadDotEnv();
 
 const num = (v, d) => (v === undefined || v === '' || isNaN(Number(v)) ? d : Number(v));
+// Size ceilings: 0 = uncapped (no small-panel hardcoded default).
+const capNum = (v, d = 0) => {
+  const n = num(v, d);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
 const bool = (v, d) => (v === undefined || v === '' ? d : /^(1|true|yes|on)$/i.test(v));
 const list = (v, d) => (v ? String(v).split(',').map(s => s.trim()).filter(Boolean) : d);
 
@@ -79,12 +84,12 @@ const cfg = {
   cacheFile: process.env.CACHE_FILE || './temp/movies/cache.json',
   dataDir: process.env.DATA_DIR || './temp/movies/data',
 
-  // limits
-  maxSendMB: num(process.env.MAX_SEND_MB, 2000),
-  // Base download limit. Verification and HTTP/HLS use the factor below;
-  // direct torrents use the base value. This is NOT WhatsApp's send limit:
-  // anything over maxSendMB is delivered as a Drime link by the bot adapters.
-  maxDownloadMB: num(process.env.MAX_DOWNLOAD_MB, 2000),
+  // limits — 0 (default) = no bot-imposed size cap; real disk guards still apply.
+  // maxSendMB is only a ranking hint when > 0 (the bot sends local files as documents).
+  maxSendMB: capNum(process.env.MAX_SEND_MB, 0),
+  // Optional download ceiling; verification, HTTP/HLS and direct torrents all
+  // treat 0 as uncapped.
+  maxDownloadMB: capNum(process.env.MAX_DOWNLOAD_MB, 0),
   downloadCapFactor: 1, // exact cap: nothing larger than the limit is ever downloaded
   minFreeMB: num(process.env.MIN_FREE_MB, 800),
   diskSizeMultiplier: num(process.env.MOVIE_DISK_SIZE_MULTIPLIER, 2),

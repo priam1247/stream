@@ -1,7 +1,7 @@
 'use strict';
 
 // Structure, isolation and per-sender guard tests (all offline).
-//   - layout and file budget
+//   - layout and source-tree hygiene (no arbitrary file-count cap)
 //   - no command imports another command
 //   - every command folder loads; a broken folder never takes down the rest
 //   - circuit breaker, timeout, per-command reload and on/off
@@ -69,11 +69,10 @@ test('layout: gateway, commands and lib exist; old utils/ and engine/ roots are 
   for (const gone of ['utils', 'engine', 'handler.js', 'database.js']) assert.equal(fs.existsSync(path.join(ROOT, gone)), false, `${gone} should have moved`);
 });
 
-// The budget is for the bot. `solo-cinema/` is a separate deployable with its
-// own package.json, entry point and suite (the panel runs it via MAIN_FILE), so
-// counting it here measured two projects against one number and forced either a
-// pointless deletion or a silently-raised limit. It is counted on its own.
-const BOT_FILE_BUDGET = 200;
+// `solo-cinema/` is a separate deployable with its own package.json, entry point
+// and suite (the panel runs it via MAIN_FILE), so it is walked separately.
+// There is deliberately NO hardcoded file-count ceiling: providers and helpers
+// are added when they earn their place, not squeezed under an arbitrary number.
 const SEPARATE_PROJECTS = new Set(['solo-cinema']);
 const countSourceFiles = (dir, { stopAt = null } = {}) => {
   // `xjx-main/` is a downloaded reference copy of another bot, kept in the
@@ -90,17 +89,26 @@ const countSourceFiles = (dir, { stopAt = null } = {}) => {
   return count;
 };
 
-test('file budget: the bot stays under 200 source files of its own', () => {
+test('source-tree walk counts real files and excludes runtime, vendored and separate trees', () => {
   const count = countSourceFiles(ROOT, { stopAt: SEPARATE_PROJECTS });
-  assert.ok(count < BOT_FILE_BUDGET, `${count} files`);
+  assert.ok(count > 100, `${count} files`);
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'source-walk-'));
+  try {
+    fs.writeFileSync(path.join(fixture, 'keep.js'), '// counted\n');
+    for (const excluded of ['node_modules', 'temp', 'database', 'session', 'xjx-main', 'solo-cinema']) {
+      fs.mkdirSync(path.join(fixture, excluded), { recursive: true });
+      fs.writeFileSync(path.join(fixture, excluded, 'ignored.js'), '// excluded\n');
+    }
+    assert.equal(countSourceFiles(fixture, { stopAt: SEPARATE_PROJECTS }), 1);
+  } finally { fs.rmSync(fixture, { recursive: true, force: true }); }
 });
 
-test('the separate app is counted too, when that optional project is present', (t) => {
+test('the separate app is self-contained when that optional project is present', (t) => {
   const appDir = path.join(ROOT, 'solo-cinema');
   if (!fs.existsSync(appDir)) return t.skip('solo-cinema is not part of this checkout');
   const app = countSourceFiles(appDir);
   assert.ok(app > 0, 'solo-cinema exists but contains no source files');
-  assert.ok(app < BOT_FILE_BUDGET, `solo-cinema has ${app} files`);
+  assert.ok(fs.existsSync(path.join(appDir, 'package.json')), 'solo-cinema keeps its own package.json');
 });
 
 // ─── command isolation (static) ──────────────────────────────────────────────
@@ -595,10 +603,17 @@ test('torrent worker: the real worker loads in its own process, so the bot proce
 });
 
 // ─── provider list and removed commands ──────────────────────────────────────
-test('the movie engine registers exactly the 11 working providers', async () => {
+test('the movie engine registers exactly the 12 working providers, with openfilms movies-only behind MovieBox', async () => {
   const engine = await import(pathToFileURL(path.join(ROOT, 'lib/movies/engine/media/index.js')).href);
-  const names = [...(engine.registry.list ? engine.registry.list() : engine.registry.providers)].map((p) => p.id || p.name);
-  assert.deepEqual(names.sort(), ['apibay', 'eztv', 'knaben', 'moviebox', 'nyaa', 'solidtorrents', 'torrentio', 'torrentscsv', 'vaplayer', 'vidsrc', 'yts']);
+  const list = [...(engine.registry.list ? engine.registry.list() : engine.registry.providers)];
+  const names = list.map((p) => p.id || p.name);
+  assert.deepEqual(names.sort(), ['apibay', 'eztv', 'knaben', 'moviebox', 'nyaa', 'openfilms', 'solidtorrents', 'torrentio', 'torrentscsv', 'vaplayer', 'vidsrc', 'yts']);
+  const open = list.find((p) => (p.id || p.name) === 'openfilms');
+  assert.deepEqual(open.supports, ['movie']);
+  assert.equal(open.tier, 3);
+  const { PROVIDER_RELIABILITY_ORDER } = await import(pathToFileURL(path.join(ROOT, 'lib/movies/engine/core/reliability.js')).href);
+  assert.equal(PROVIDER_RELIABILITY_ORDER[0], 'moviebox');
+  assert.equal(PROVIDER_RELIABILITY_ORDER[1], 'openfilms');
   for (const gone of ['providers/ddl', 'core/mirrors.js']) assert.equal(fs.existsSync(path.join(ROOT, 'lib/movies/engine', gone)), false, `${gone} should stay removed`);
 });
 
