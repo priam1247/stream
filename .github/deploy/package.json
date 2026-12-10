@@ -1,0 +1,17 @@
+{
+  "name": "zafar-deploy-tooling",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GitHub Actions-only SFTP sync for ZaFar Bot (never shipped to the bot host)",
+  "type": "commonjs",
+  "scripts": {
+    "test": "node --test ../tests/repository-safety.test.cjs ../tests/deploy-plan.test.cjs ../tests/start-script.test.cjs ../tests/loopback-sftp.test.cjs"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "dependencies": {
+    "ssh2": "1.17.0",
+    "yaml": "2.8.2"
+  }
+}

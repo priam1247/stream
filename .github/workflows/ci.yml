@@ -1,23 +1,26 @@
-name: Bot and dashboard checks
+name: CI
 
-# Validation only: deployments are managed separately in Botkeep.
+# Validation only: deployments live in deploy.yml and run only after this
+# workflow succeeds on a push to main.
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '**.md'
   pull_request:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: bot-dashboard-ci-${{ github.ref }}-${{ github.sha }}
-  cancel-in-progress: false
+  group: bot-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  selftest:
-    name: Selftest & Dashboard Build Gate
+  test:
+    name: Bot test & sync-safety gate
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
 
@@ -26,44 +29,46 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: |
-            the bot/package-lock.json
-            dashboard/package-lock.json
+            package-lock.json
+            .github/deploy/package-lock.json
 
-      - name: Test repository deployment safety
+      - name: Install isolated sync-guard tooling
+        run: npm ci --prefix .github/deploy --no-audit --no-fund
+
+      - name: Test repository workflow & sync safety
         run: node --test .github/tests/repository-safety.test.cjs
 
       - name: Install bot dependencies
-        working-directory: the bot
-        run: npm ci
+        run: npm ci --no-audit --no-fund
 
       - name: Bot offline selftest
-        working-directory: the bot
         run: npm run selftest
 
+      - name: Structure tests
+        run: npm run test:structure
+
       - name: Media regression tests
-        working-directory: the bot
         run: npm run test:media
 
       - name: Bugfix regression tests
-        working-directory: the bot
         run: npm run test:bugfixes
 
       - name: Session and routing tests
-        working-directory: the bot
         run: npm run test:sessions
 
       - name: Worker pool tests
-        working-directory: the bot
         run: npm run test:workers
 
       - name: Storage and auth mirror tests
-        working-directory: the bot
         run: npm run test:storage
 
-      - name: Verify standalone dashboard typecheck & build
-        working-directory: dashboard
+      - name: Startup wrapper syntax & behavior tests
         run: |
-          npm ci
-          npm test
-          npm run typecheck
-          npm run build
+          sh -n start.sh
+          node --test .github/tests/start-script.test.cjs
+
+      - name: Test sync-guard planner & transfer executor offline
+        run: |
+          node --test .github/tests/deploy-plan.test.cjs .github/tests/loopback-sftp.test.cjs
+          for f in .github/deploy/*.cjs; do node --check "$f"; done
+          node -e "require('./.github/deploy/sftp.cjs'); require('./.github/deploy/panel-restart.cjs'); console.log('deploy modules load cleanly');"
