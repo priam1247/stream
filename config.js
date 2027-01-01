@@ -105,8 +105,9 @@ module.exports = {
     tempMaxMB: capMB(env.TEMP_MAX_MB, 2048),
   },
   // Reject immediately if memory is critically low; commands never queue.
+  // Set to 0 to disable (default: 0, no RAM check).
   queue: {
-    minFreeMB: Math.max(0, Number(env.QUEUE_MIN_FREE_MB ?? 220)),
+    minFreeMB: Math.max(0, Number(env.QUEUE_MIN_FREE_MB ?? 0)),
   },
 
   messages: {
@@ -160,7 +161,7 @@ module.exports = {
     // Optional ranking hint / transfer ceiling in MB; 0 = no bot-imposed cap.
     maxSendMB: capMB(env.MOVIE_MAX_SEND_MB ?? env.MAX_SEND_MB, 0),
     maxDownloadMB: capMB(env.MOVIE_MAX_DOWNLOAD_MB ?? env.MAX_DOWNLOAD_MB, 0),
-    minFreeMB: Number(env.MOVIE_MIN_FREE_MB || 800),  // refuse a download below this
+    minFreeMB: Number(env.MOVIE_MIN_FREE_MB || 0),  // 0 = no disk floor check
     diskSizeMultiplier: Number(env.MOVIE_DISK_SIZE_MULTIPLIER ?? 1.5),
     diskOverheadMB: Number(env.MOVIE_DISK_OVERHEAD_MB ?? 400),
     unknownSizeMB: Number(env.MOVIE_DISK_UNKNOWN_SIZE_MB ?? 2000),
