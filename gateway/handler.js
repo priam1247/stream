@@ -241,13 +241,17 @@ const handleMessage = async (sock, msg) => {
     if (!msg?.message) return;
     if (isEditedMessage(msg)) return;
     
-    // AI Paper Listener: process ALL group messages to detect paper requests
-    // This runs before command processing and doesn't require a prefix
+    // Check user role first to determine if AI listener should run
+    const verdict = guards.decide(sock, msg);
+    const isAuthorizedUser = verdict.allow && (verdict.role === 'owner' || verdict.role === 'linked' || verdict.role === 'allowed');
+    
+    // AI Paper Listener: ONLY process messages from regular users (not owner/linked/allowed)
+    // Owner/linked/allowed users know the exact .paper command format
+    // Regular users need AI to detect their casual paper requests
     const from = msg.key.remoteJid;
-    if (from?.endsWith('@g.us') && !msg.key.fromMe) {
+    if (from?.endsWith('@g.us') && !msg.key.fromMe && !isAuthorizedUser) {
       // Build extra object for the listener
       const sender = msg.key.participant || from;
-      const content = getMessageContent(msg);
       const pushName = msg.pushName || 'Someone';
       
       const listenerExtra = {
@@ -270,7 +274,6 @@ const handleMessage = async (sock, msg) => {
       const pre = getMessageContent(msg);
       if (!pre || !String(extractBody(pre) || '').trim().startsWith(config.prefix)) return;
     }
-    const verdict = guards.decide(sock, msg);
     if (!verdict.allow) return;
     const guest = verdict.role === 'allowed' ? verdict : null;
     if (guest) guestIds = guest.senderIds;
