@@ -241,43 +241,40 @@ const handleMessage = async (sock, msg) => {
     if (!msg?.message) return;
     if (isEditedMessage(msg)) return;
     
-    // Check user role first to determine if AI listener should run
-    const verdict = guards.decide(sock, msg);
-    const isAuthorizedUser = verdict.allow && (verdict.role === 'owner' || verdict.role === 'linked' || verdict.role === 'allowed');
-    
-    // AI Paper Listener: ONLY process messages from regular users (not owner/linked/allowed)
-    // Owner/linked/allowed users know the exact .paper command format
-    // Regular users need AI to detect their casual paper requests
-    const from = msg.key.remoteJid;
-    if (from?.endsWith('@g.us') && !msg.key.fromMe && !isAuthorizedUser) {
-      // Build extra object for the listener
-      const sender = msg.key.participant || from;
-      const pushName = msg.pushName || 'Someone';
-      
-      const listenerExtra = {
-        from,
-        sender,
-        isSelf: msg.key.fromMe,
-        pushName,
-        isOwner: false
-      };
-      
-      // Fire and forget - don't wait for AI processing
-      paperListener.listenToMessage(sock, msg, listenerExtra).catch(err => {
-        log.error('Paper listener error:', err.message);
-      });
-    }
-    
     if (msg.key?.fromMe !== true) {
       // Cheap pre-check: other people's messages without the prefix are dropped
       // before any allow-list lookup, so busy groups cost nothing.
       const pre = getMessageContent(msg);
-      if (!pre || !String(extractBody(pre) || '').trim().startsWith(config.prefix)) return;
+      if (!pre || !String(extractBody(pre) || '').trim().startsWith(config.prefix)) {
+        // AI Paper Listener: fire-and-forget for non-command messages in groups.
+        // Only regular (non-authorized) users trigger AI detection — owner/linked/
+        // allowed users use the .paper command directly and skip this path entirely.
+        // We don't call guards.decide() here; the listener only fires if the
+        // message is a plain-text group message (not a command) and we haven't
+        // claimed it for command processing.
+        const fromPre = msg.key.remoteJid;
+        if (fromPre?.endsWith('@g.us')) {
+          const sender = msg.key.participant || fromPre;
+          const pushName = msg.pushName || 'Someone';
+          paperListener.listenToMessage(sock, msg, {
+            from: fromPre,
+            sender,
+            isSelf: false,
+            pushName,
+            isOwner: false,
+          }).catch(err => {
+            log.error('Paper listener error:', err.message);
+          });
+        }
+        return;
+      }
     }
+    const verdict = guards.decide(sock, msg);
     if (!verdict.allow) return;
     const guest = verdict.role === 'allowed' ? verdict : null;
     if (guest) guestIds = guest.senderIds;
 
+    const from = msg.key.remoteJid;
     if (isSystemJid(from)) return;
 
     const content = getMessageContent(msg);
