@@ -45,9 +45,20 @@ function parseArgs(args) {
   if (!tokens.length) return null;
   let episode = 1;
   const last = tokens[tokens.length - 1];
-  if (tokens.length > 1 && /^(?:ep?|episode)?\d{1,4}$/i.test(last)) {
-    episode = Number(last.replace(/^\D+/, ''));
-    tokens.pop();
+  // Only treat trailing number as episode if explicitly prefixed (ep/e/episode),
+  // or if it's a single digit (1-9) unlikely to be a title component.
+  // This avoids treating a trailing year like "2025" as an episode number.
+  if (tokens.length > 1) {
+    const explicitMatch = last.match(/^(?:ep?|episode)(\d{1,4})$/i);
+    const smallNumberMatch = last.match(/^(\d)$/); // Single digit only
+
+    if (explicitMatch) {
+      episode = Number(explicitMatch[1]);
+      tokens.pop();
+    } else if (smallNumberMatch && !dramabox.looksLikeBookId(tokens.join(' '))) {
+      episode = Number(smallNumberMatch[1]);
+      tokens.pop();
+    }
   }
   const query = tokens.join(' ');
   return { query, episode, bookId: dramabox.looksLikeBookId(query) ? query : null };

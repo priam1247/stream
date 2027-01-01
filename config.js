@@ -35,7 +35,8 @@ const list = (raw, fallback = '') => String(raw || fallback).split(',').map(s =>
 // Ignore legacy branding in existing environment files without changing access rules.
 const displayName = (raw, fallback) => {
   const value = String(raw || '').trim();
-  return value && !/zafar|\bbot\b/i.test(value) ? value : fallback;
+  // Only discard if it's exactly "zafar" or "bot", not if it contains them
+  return value && !/^(zafar|bot)$/i.test(value) ? value : fallback;
 };
 // Media size limits are opt-in: 0 (or unset) means NO bot-imposed size cap.
 // Real disk free space (statfs + per-job reservations + MIN_FREE_MB) and the
@@ -149,9 +150,9 @@ module.exports = {
     // 1080 → 720 → 480 instead of failing when a quality has no source
     qualityFallback: env.QUALITY_FALLBACK !== '0',
 
-    // HLS acceleration: 'auto' tries N_m3u8DL-RE (parallel segments + ffmpeg mux)
-    // first, falling back to ffmpeg HLS remux and pure-JS segment download.
-    hlsEngine: String(env.MOVIE_HLS_ENGINE || 'auto').toLowerCase(),
+    // HLS acceleration: 'native' uses downloadHlsNative (+ local ffmpeg mux).
+    // N_m3u8DL-RE bridge is disabled; 'auto' and 'ffmpeg' also fall back to native.
+    hlsEngine: String(env.MOVIE_HLS_ENGINE || 'native').toLowerCase(),
     hlsThreads: Math.max(1, Math.min(32, Number(env.NM3U8DL_THREADS || 16))),
     hlsRetries: Math.max(1, Math.min(20, Number(env.NM3U8DL_RETRIES || 10))),
 

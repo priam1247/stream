@@ -63,7 +63,10 @@ const SNAPSHOT_MAX_AGE  = 24 * 60 * 60 * 1000;  // snapshot older → full re-wa
 const paperSearch       = require('./search');
 // No cap by default (.paper always sent every paper). Set PAPER_MAX_SEND_MB
 // only if the host truly cannot push large files.
-const MAX_SEND_BYTES    = 0; // no size cap
+const MAX_SEND_BYTES    = (() => {
+  const mb = Number(process.env.PAPER_MAX_SEND_MB || 0);
+  return mb > 0 ? mb * 1024 * 1024 : 0;
+})();
 const SNAPSHOT_VERSION  = 1;
 const SNAPSHOT_PATH     = path.join(__dirname, '../../database/vault_snapshot.json');
 

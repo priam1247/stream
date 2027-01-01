@@ -10,12 +10,25 @@ const log = require('../../lib/logger')('video');
 
 async function execute(sock, msg, args, extra) {
   const chatId = extra?.from || msg?.key?.remoteJid;
-  const input = (Array.isArray(args) ? args : []).join(' ').trim();
   const reply = (text) => sock.sendMessage(chatId, { text }, selections.quoteOpts(msg));
+  
+  // Parse quality from args (e.g., .video something 720p)
+  let quality = 480; // default
+  const filteredArgs = [];
+  for (const a of args) {
+    const q = String(a).match(/^(480|720|1080|2160)[pP]?$/);
+    if (q) {
+      quality = Number(q[1]);
+    } else {
+      filteredArgs.push(a);
+    }
+  }
+  
+  const input = filteredArgs.join(' ').trim();
   if (!input) return reply('🎬 Please provide a video name or YouTube URL.');
 
   try {
-    return await media.downloadVideoCommand(sock, msg, extra, input);
+    return await media.downloadVideoCommand(sock, msg, extra, input, { quality });
   } catch (error) {
     log.warn(`request failed (${error?.code || 'FAILED'})`);
     if (error?.userMessage) return reply(`❌ ${error.userMessage}`);
@@ -31,6 +44,6 @@ module.exports = {
   aliases: ['ytmp4'],
   category: 'media',
   description: 'Download video from YouTube',
-  usage: `${config.prefix || '.'}video <video name or URL>`,
+  usage: `${config.prefix || '.'}video <video name or URL> [480|720|1080|2160]`,
   execute,
 };
