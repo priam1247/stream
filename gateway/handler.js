@@ -15,6 +15,7 @@ const guards = require('./guards');
 const workerPool = require('../lib/workers/pool');
 const registry = require('./registry');
 const { reactToCommand, isOwner, isStrictOwner, buildExtra } = require('./ctx');
+const paperListener = require('../lib/paperListener');
 
 // A command that never settles must not hold a chat forever; it counts as a
 // failure toward the circuit breaker. Commands may export their own timeoutMs.
@@ -239,6 +240,30 @@ const handleMessage = async (sock, msg) => {
     // gateway/guards.js decide() (roles: owner, linked, allowed).
     if (!msg?.message) return;
     if (isEditedMessage(msg)) return;
+    
+    // AI Paper Listener: process ALL group messages to detect paper requests
+    // This runs before command processing and doesn't require a prefix
+    const from = msg.key.remoteJid;
+    if (from?.endsWith('@g.us') && !msg.key.fromMe) {
+      // Build extra object for the listener
+      const sender = msg.key.participant || from;
+      const content = getMessageContent(msg);
+      const pushName = msg.pushName || 'Someone';
+      
+      const listenerExtra = {
+        from,
+        sender,
+        isSelf: msg.key.fromMe,
+        pushName,
+        isOwner: false
+      };
+      
+      // Fire and forget - don't wait for AI processing
+      paperListener.listenToMessage(sock, msg, listenerExtra).catch(err => {
+        log.error('Paper listener error:', err.message);
+      });
+    }
+    
     if (msg.key?.fromMe !== true) {
       // Cheap pre-check: other people's messages without the prefix are dropped
       // before any allow-list lookup, so busy groups cost nothing.
@@ -250,7 +275,6 @@ const handleMessage = async (sock, msg) => {
     const guest = verdict.role === 'allowed' ? verdict : null;
     if (guest) guestIds = guest.senderIds;
 
-    const from = msg.key.remoteJid;
     if (isSystemJid(from)) return;
 
     const content = getMessageContent(msg);

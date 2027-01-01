@@ -386,6 +386,14 @@ async function startService() {
   onMessage: (sock, msg) => handler.handleMessage(sock, msg),
   onOpen: (sock) => {
     handler.onSocketOpen?.(sock);
+    
+    // Store sock globally for paper queue scheduler
+    globalThis.sock = sock;
+    
+    // Start paper queue scheduler (processes queue every hour)
+    const paperListener = require('./lib/paperListener');
+    paperListener.startScheduler();
+    
     // Say "ready" once per account; later reconnects are routine and stay quiet.
     const who = String(sock?.__accountNumber || sock?.__sessionId || 'primary');
     if (!globalThis.__waOpened) globalThis.__waOpened = new Set();
