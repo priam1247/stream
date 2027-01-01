@@ -203,4 +203,13 @@ module.exports = {
     // shared Drime workspace instead.
     workspaceId: Number(env.DRIME_WORKSPACE_ID || 0),
   },
+
+  // ─── Gemini AI (Google AI Studio) ─────────────────────────────────────
+  // Free tier: 1,500 requests/day, no credit card required.
+  // Used for intelligent paper request detection from natural language.
+  // Get your free API key from: https://aistudio.google.com/app/apikey
+  gemini: {
+    apiKey: env.GEMINI_API_KEY || '',
+    model: env.GEMINI_MODEL || 'gemini-2.0-flash-exp',
+  },
 };
