@@ -57,6 +57,33 @@ code):
 
 `.paper PHYS 1101 2024` is exactly what those three become.
 
+### The code harness (`lib/paperCodes.js`)
+
+The model reads language; **it does not choose course codes**. Every message
+goes through a deterministic harness first:
+
+| Student wrote | Harness answer | Why |
+|---|---|---|
+| `phy 1101` | `PHYS 1101` | "phy" is physics, and physics owns PHYS |
+| `bio 1201` | `BIOL 1201` | biology owns BIOL / BIOM / BIOP; 1201 + canonical order |
+| `bio 1301` | `BIOM 1301` | only BIOM holds 1301 |
+| `matm 4701` | `MATM 4701` | the vault code was typed literally |
+| `pharm 3101` | `PHYM 3101` | pharmacy's PHYM is not stolen by physics' PHY |
+| `share 1201` | nothing | several codes hold 1201, so it refuses to guess |
+
+The vocabulary is a ~30-subject dictionary (subject names, abbreviations and
+common typos) intersected with **your** vault: a subject word can only ever
+resolve to codes that exist. When it cannot decide, it drops the request rather
+than sending the wrong course — a missed paper is recoverable, a wrong one is
+not. Whatever the model answers is then ignored if it disagrees with the
+harness.
+
+See the whole mapping for your vault at any time:
+
+```bash
+npm run check:gemini -- --codes
+```
+
 ### The "big brain" bit
 
 Before each call the prompt is given a digest of the **real vault** (built from
@@ -95,6 +122,7 @@ Only the PDFs. The AI path runs the paper command in **quiet mode**:
 |---|---|---|
 | PDFs per group per hour | 10 | `PAPER_MAX_PER_HOUR` |
 | PDFs per group per day | 30 | `PAPER_MAX_PER_DAY` |
+| PDFs per single query (`.paper` cap) | 10 | `PAPER_MAX_PER_QUERY` |
 | Same course+module+year asked twice in a window | answered once, both students tagged | — |
 | Same file already sent in that group | skipped for 5 days | `PAPER_DEDUPE_DAYS` |
 | Messages buffered per group | 30 (oldest dropped) | — |
@@ -142,6 +170,14 @@ curl -s -H "x-goog-api-key: $GEMINI_API_KEY" -H 'Content-Type: application/json'
 Expect a `candidates` block. `404` → that model id is not on your project
 (free-tier ids rotate; check the pricing page and set `GEMINI_MODEL`).
 `429` → quota, `401/403` → key or project problem.
+
+**Watch the two caps together.** One request is answered with up to
+`PAPER_MAX_PER_QUERY` PDFs (10 by default), and that same number is charged
+against the hourly cap. So with the defaults, a single request can fill a
+group's whole hour — a request that arrives right after it is held until the
+next hour. If students ask often, either raise `PAPER_MAX_PER_HOUR` (e.g. 30) or
+lower `PAPER_MAX_PER_QUERY` (e.g. 5). Only the PDFs actually sent are counted,
+never the maximum.
 
 ## Configuration
 
@@ -197,7 +233,9 @@ commands/paper/index.js in quiet mode  →  PDFs + @requester tag
 ## Verifying it
 
 ```bash
-npm run test:ai     # 33 offline tests: extraction, validation, retries, dedupe
+npm run test:ai                       # 41 offline tests: harness, extraction, retries, dedupe
+npm run check:gemini -- --codes       # subject → vault codes, no quota spent
+npm run check:gemini                  # one real batch end to end
 LOG_LEVEL=debug npm start
 ```
 
@@ -206,7 +244,7 @@ In the logs:
 ```
 INFO  paperListener  AI paper reader armed — reading group messages every 60 min (instant for the first 10 min after start)
 INFO  geminiAI       read 7 message(s) → 2 paper request(s) (PHYS 1101, CHEM 1201 2024)
-INFO  paperListener  sent PHYS 1101 to 120363000000000123@g.us for 1 requester(s)
+INFO  paperListener  sent PHYS 1101 to 120363000000000123@g.us (3 PDFs) for 1 requester(s)
 ```
 
 To try it without waiting for the hour, restart the bot and send a request in
@@ -221,4 +259,5 @@ the first ten minutes; or temporarily set `PAPER_AI_WINDOW_MINUTES=5`.
 | `model "…" is not available — trying a fallback` | Your `GEMINI_MODEL` was retired. Set a current id. |
 | `Gemini daily quota reached` | Free-tier quota gone until UTC midnight; messages are held, not lost. |
 | `read N message(s) → 0 paper request(s)` | Either ordinary chat, or the vault digest is empty (run `.refreshpapers` so the snapshot exists). |
+| `cap reached in … left unsent` | The hourly or daily cap is used up; see the two-cap note above. |
 | Papers never appear | Check the group's caps and `PAPER_DEDUPE_DAYS` — the same file is not re-sent inside 5 days. |

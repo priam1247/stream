@@ -902,6 +902,9 @@ module.exports = [
     _browseCode: browseCode,
     _getVaultForTests,
     _setVaultFilesForTests,
+    // The AI reader calls this at boot when no vault index exists yet.
+    _ensureVault: () => ensureVault(),
+    _vaultSummary: () => (_vault ? { files: _vault.files.length, source: _vault.source, fetchedAt: _vault.fetchedAt } : null),
     _setDownloaderForTests: (fn) => { _downloader = fn || realDownloadFileToDisk; },
     MAX_PAPERS_PER_QUERY,
   }),
