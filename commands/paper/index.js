@@ -584,7 +584,8 @@ const paperCmd = {
 
   // StudyMW advert: every 2nd .paper in a group, sent after the command finishes.
   async execute(sock, msg, args, extra) {
-    const adDue = paperAd.tick(extra?.from);
+    // The AI path (`extra.quiet`) must look like a member sharing files, not an ad slot.
+    const adDue = extra?.quiet ? false : paperAd.tick(extra?.from);
     try {
       return await paperCmd._run(sock, msg, args, extra);
     } finally {
@@ -752,6 +753,13 @@ const paperCmd = {
         return extra.reply('❌ Matching papers exceed the file size limit.');
       }
 
+      // AI path: `extra.mentions` are the students who asked. They are tagged
+      // once, in the caption of the first paper, so a queued send still shows
+      // who it is for without posting a separate message.
+      let pendingMentions = Array.isArray(extra?.mentions)
+        ? extra.mentions.map((jid) => String(jid || '').trim()).filter(Boolean)
+        : [];
+
       for (let i = 0; i < sendable.length; i += PAPER_DOWNLOAD_CONCURRENCY) {
         const chunk = sendable.slice(i, i + PAPER_DOWNLOAD_CONCURRENCY);
         const jobs = await Promise.all(chunk.map(async (file) => {
@@ -774,13 +782,19 @@ const paperCmd = {
             try {
               const { type, year: fileYear, monthDisplay, subjectName: sn } = parsed(job.file);
               const caption = [sn, type, [monthDisplay, fileYear].filter(Boolean).join(' ')].filter(Boolean).join(' · ') || undefined;
+              const tag = pendingMentions.length
+                ? pendingMentions.map((jid) => `@${jid.split('@')[0]}`).join(' ')
+                : '';
+              const fullCaption = [caption, tag].filter(Boolean).join('\n') || undefined;
 
               await sock.sendMessage(extra.from, {
                 document: { url: job.tmp },
                 fileName: job.file.name,
                 mimetype: 'application/pdf',
-                ...(caption ? { caption } : {}),
+                ...(fullCaption ? { caption: fullCaption } : {}),
+                ...(pendingMentions.length ? { mentions: pendingMentions.slice() } : {}),
               }, selections.quoteOpts(msg));
+              pendingMentions = [];
 
               sentIds.push(job.file.id);
               telemetry.recordDownloadSuccess('paper');
@@ -807,7 +821,7 @@ const paperCmd = {
     } catch (error) {
       telemetry.recordFailure('paper');
       console.error('[paper] command error:', error.message);
-      await react(sock, msg, '❌');
+      if (!extra?.quiet) await react(sock, msg, '❌');
       return extra.reply(vaultFailureMessage(error, Boolean(extra?.isOwner), '❌ Paper vault unavailable.'));
     }
   },

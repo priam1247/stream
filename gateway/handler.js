@@ -246,12 +246,13 @@ const handleMessage = async (sock, msg) => {
       // before any allow-list lookup, so busy groups cost nothing.
       const pre = getMessageContent(msg);
       if (!pre || !String(extractBody(pre) || '').trim().startsWith(config.prefix)) {
-        // AI Paper Listener: fire-and-forget for non-command messages in groups.
-        // Only regular (non-authorized) users trigger AI detection — owner/linked/
-        // allowed users use the .paper command directly and skip this path entirely.
-        // We don't call guards.decide() here; the listener only fires if the
-        // message is a plain-text group message (not a command) and we haven't
-        // claimed it for command processing.
+        // AI Paper Listener: fire-and-forget for ordinary group messages.
+        // Members who know no commands ask for papers in plain language; the
+        // listener buffers those messages and reads them once an hour (see
+        // lib/paperListener.js). Owner/linked/allowed users skip this entirely
+        // because they use .paper themselves. We don't call guards.decide()
+        // here: the listener does its own authorisation check, and only plain
+        // text group messages that are not commands ever reach it.
         const fromPre = msg.key.remoteJid;
         if (fromPre?.endsWith('@g.us')) {
           const sender = msg.key.participant || fromPre;
