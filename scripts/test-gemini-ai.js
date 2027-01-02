@@ -781,3 +781,63 @@ test('the hourly allowance is charged for the PDFs actually sent', async () => {
   assert.equal(sent.filter((b) => b.document).length, 3);
   assert.deepEqual(recorded, [3], 'three PDFs sent must charge three, not ten');
 });
+
+// ─── Fairness caps ──────────────────────────────────────────────────────────
+test('an AI answer ships at most 5 papers; the owner keeps 10', async () => {
+  const paper = bot('commands/paper/index.js')[0];
+  listener._setInstantForTests(false);
+  listener._setPaperCommandForTests(null);
+  listener._setQueueForTests({ canSendMore: () => ({ canSendHourly: true, canSendDaily: true }), recordSent: () => {} });
+
+  const files = [];
+  for (let i = 0; i < 12; i++) {
+    files.push({
+      id: 5000 + i,
+      hash: `h${5000 + i}`,
+      name: `ZOO 1101 Exam ${2000 + i}.pdf`,
+      size: 3000 + i,
+      created_at: '2026-01-01',
+    });
+  }
+  paper._setVaultFilesForTests(files);
+  paper._setDownloaderForTests(async () => ({ tmp: '/nonexistent', releaseHold() {} }));
+
+  // AI path (quiet), in its own group so the send history is clean.
+  const aiChat = '120363000000000777@g.us';
+  listener._setGeminiForTests(fakeGemini(() => [{
+    chatId: aiChat, sender: STUDENT_A, senderName: 'A', text: 'zoo 1101',
+    messageId: 'w-zoo', at: Date.now(), code: 'ZOO', module: '1101', year: null, confidence: 0.95,
+  }]));
+  const aiSent = [];
+  const aiSock = { sendMessage: async (_c, body) => { aiSent.push(body); return { key: { id: 'x' } }; } };
+  await listener.listenToMessage(aiSock, {
+    key: { remoteJid: aiChat, id: 'w-zoo', fromMe: false, participant: STUDENT_A },
+    message: { conversation: 'zoo 1101' },
+    pushName: 'A',
+  }, { from: aiChat, sender: STUDENT_A, pushName: 'A', isSelf: false });
+  await listener.runWindow(aiSock);
+
+  // Owner path (not quiet), separate group.
+  const ownerChat = '120363000000000888@g.us';
+  const ownerSent = [];
+  const ownerSock = { sendMessage: async (_c, body) => { ownerSent.push(body); return { key: { id: 'x' } }; } };
+  await paper.execute(ownerSock, { key: { remoteJid: ownerChat, id: 'm' } }, ['zoo', '1101'], {
+    from: ownerChat, sender: '265990000000@s.whatsapp.net', isOwner: true,
+    reply: async () => {}, status: async () => ({ update: async () => {} }),
+  });
+
+  paper._setDownloaderForTests(null);
+  paper._setVaultFilesForTests(null);
+
+  assert.equal(aiSent.filter((b) => b.document).length, 5, 'members get the 5 newest');
+  assert.equal(ownerSent.filter((b) => b.document).length, 10, 'the owner still gets 10');
+});
+
+test('the hourly and daily allowances allow several different requests', () => {
+  const queue = bot('lib/paperQueue.js');
+  assert.equal(queue.MAX_PDF_PER_HOUR, 30);
+  assert.equal(queue.MAX_PDF_PER_DAY, 60);
+  // 30/hour ÷ 5 per AI answer = six different courses served in one busy hour.
+  const paper = bot('commands/paper/index.js')[0];
+  assert.ok(queue.MAX_PDF_PER_HOUR / paper.AI_MAX_PAPERS_PER_QUERY >= 6);
+});

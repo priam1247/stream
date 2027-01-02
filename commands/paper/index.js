@@ -570,6 +570,10 @@ const agoText = (at) => {
   return days <= 0 ? 'today' : days === 1 ? 'yesterday' : `${days} days ago`;
 };
 const MAX_PAPERS_PER_QUERY = Math.max(1, Math.min(20, Number(process.env.PAPER_MAX_PER_QUERY) || 10));
+// The AI answers ordinary members, so it gets a smaller slice: 5 newest papers,
+// and anyone who wants older ones says the year. The owner typing .paper is
+// unaffected and still gets the full per-query cap.
+const AI_MAX_PAPERS_PER_QUERY = Math.max(1, Math.min(20, Number(process.env.PAPER_AI_MAX_PER_QUERY) || 5));
 const paperDownloadConcurrency = Number(process.env.PAPER_DOWNLOAD_CONCURRENCY || MAX_PAPERS_PER_QUERY);
 const PAPER_DOWNLOAD_CONCURRENCY = Number.isFinite(paperDownloadConcurrency) && Math.floor(paperDownloadConcurrency) >= 1
   ? Math.floor(paperDownloadConcurrency) : MAX_PAPERS_PER_QUERY;
@@ -595,6 +599,7 @@ const paperCmd = {
 
   async _run(sock, msg, args, extra) {
     const P = config.prefix || '.';
+    const perQueryCap = extra?.quiet ? AI_MAX_PAPERS_PER_QUERY : MAX_PAPERS_PER_QUERY;
     const telemetry = require('../../lib/telemetry');
     // The owner may resend inside the window with `--force`.
     const force = Boolean(extra?.isOwner) && args.some((a) => /^(--force|-f)$/i.test(a));
@@ -739,9 +744,9 @@ const paperCmd = {
       for (const file of toSend) {
         (MAX_SEND_BYTES && (file.size || 0) > MAX_SEND_BYTES ? tooLarge : allSendable).push(file);
       }
-      const cappedCount = allSendable.length > MAX_PAPERS_PER_QUERY ? allSendable.length - MAX_PAPERS_PER_QUERY : 0;
+      const cappedCount = allSendable.length > perQueryCap ? allSendable.length - perQueryCap : 0;
       // sortPapers() orders newest first, so the newest papers are at the front.
-      const sendable = cappedCount > 0 ? allSendable.slice(0, MAX_PAPERS_PER_QUERY) : allSendable;
+      const sendable = cappedCount > 0 ? allSendable.slice(0, perQueryCap) : allSendable;
 
       const statusNotes = [summary];
       if (recentlySent.length > 0) statusNotes.push(`_${recentlySent.length} already sent in this ${where} in the last ${days} days — skipped_`);
@@ -907,6 +912,7 @@ module.exports = [
     _vaultSummary: () => (_vault ? { files: _vault.files.length, source: _vault.source, fetchedAt: _vault.fetchedAt } : null),
     _setDownloaderForTests: (fn) => { _downloader = fn || realDownloadFileToDisk; },
     MAX_PAPERS_PER_QUERY,
+    AI_MAX_PAPERS_PER_QUERY,
   }),
   countpapersCmd,
   refreshpapersCmd,

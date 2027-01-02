@@ -120,9 +120,10 @@ Only the PDFs. The AI path runs the paper command in **quiet mode**:
 
 | Rule | Default | Setting |
 |---|---|---|
-| PDFs per group per hour | 10 | `PAPER_MAX_PER_HOUR` |
-| PDFs per group per day | 30 | `PAPER_MAX_PER_DAY` |
-| PDFs per single query (`.paper` cap) | 10 | `PAPER_MAX_PER_QUERY` |
+| PDFs per group per hour | **30** | `PAPER_MAX_PER_HOUR` |
+| PDFs per group per day | **60** | `PAPER_MAX_PER_DAY` |
+| PDFs per AI answer (a member's request) | **5** | `PAPER_AI_MAX_PER_QUERY` |
+| PDFs per `.paper` query (the owner) | 10 | `PAPER_MAX_PER_QUERY` |
 | Same course+module+year asked twice in a window | answered once, both students tagged | — |
 | Same file already sent in that group | skipped for 5 days | `PAPER_DEDUPE_DAYS` |
 | Messages buffered per group | 30 (oldest dropped) | — |
@@ -171,13 +172,13 @@ Expect a `candidates` block. `404` → that model id is not on your project
 (free-tier ids rotate; check the pricing page and set `GEMINI_MODEL`).
 `429` → quota, `401/403` → key or project problem.
 
-**Watch the two caps together.** One request is answered with up to
-`PAPER_MAX_PER_QUERY` PDFs (10 by default), and that same number is charged
-against the hourly cap. So with the defaults, a single request can fill a
-group's whole hour — a request that arrives right after it is held until the
-next hour. If students ask often, either raise `PAPER_MAX_PER_HOUR` (e.g. 30) or
-lower `PAPER_MAX_PER_QUERY` (e.g. 5). Only the PDFs actually sent are counted,
-never the maximum.
+**How the numbers work together.** A member's request is answered with the **5
+newest** papers — enough to be useful, small enough that one person cannot eat
+the group's allowance. Anyone who wants older papers says the year
+("chem 1201 2019") and gets that year's papers instead. Only the PDFs actually
+sent are counted, never the maximum, so 30 per hour is roughly **six different
+requests** in a busy hour, and a quiet hour simply goes unused. The owner is
+not affected: `.paper` still sends up to 10 per query.
 
 ## Configuration
 
@@ -198,6 +199,12 @@ GEMINI_MIN_CONFIDENCE=0.75
 # Rhythm
 PAPER_AI_WINDOW_MINUTES=60
 PAPER_AI_INSTANT_MINUTES=10
+
+# Fairness caps
+PAPER_AI_MAX_PER_QUERY=5     # PDFs per member request (the 5 newest)
+PAPER_MAX_PER_HOUR=30        # PDFs per group per hour
+PAPER_MAX_PER_DAY=60         # PDFs per group per day
+PAPER_MAX_PER_QUERY=10       # PDFs per .paper query typed by the owner
 ```
 
 ### Free tier reality
@@ -233,7 +240,7 @@ commands/paper/index.js in quiet mode  →  PDFs + @requester tag
 ## Verifying it
 
 ```bash
-npm run test:ai                       # 41 offline tests: harness, extraction, retries, dedupe
+npm run test:ai                       # 43 offline tests: harness, extraction, retries, dedupe
 npm run check:gemini -- --codes       # subject → vault codes, no quota spent
 npm run check:gemini                  # one real batch end to end
 LOG_LEVEL=debug npm start
