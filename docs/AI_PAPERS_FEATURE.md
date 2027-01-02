@@ -100,16 +100,51 @@ Only the PDFs. The AI path runs the paper command in **quiet mode**:
 | Messages buffered per group | 30 (oldest dropped) | — |
 | Gemini calls per window | 6, rest waits | `PAPER_AI_MAX_CALLS_PER_WINDOW` |
 
+## Getting a key
+
+1. Open **<https://aistudio.google.com/apikey>** and sign in with any Google
+   account (AI Studio is 18+).
+2. Accept the Generative AI terms. A new account gets a **default Cloud project
+   and key** automatically; if you already use Google Cloud, import the project
+   first (**Dashboard → Projects → Import projects**).
+3. Click **Create API key**, pick the project, name it, then copy the
+   `AIza…` value. Keys created since May 2026 are *auth* keys — bound to a
+   service account and restricted to the Gemini API, which is what you want.
+4. Put it in the bot (never in git — `.env` is ignored):
+   * panel with startup/env variables → `GEMINI_API_KEY=AIza...`
+   * otherwise `.env` next to `index.js` → `GEMINI_API_KEY=AIza...`
+
+Two things that catch people out:
+
+* a brand-new key can take **up to a minute** to activate; an immediate `401`
+  is normal — wait and retry
+* if **Create API key** is greyed out, the Google account needs IAM permission
+  on that project (Project Editor), or make a fresh project not tied to an
+  organisation
+
+Smoke-test the key before touching the bot (keep it in the environment):
+
+```bash
+curl -s -H "x-goog-api-key: $GEMINI_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"contents":[{"parts":[{"text":"Reply with exactly: OK"}]}]}' \
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+```
+
+Expect a `candidates` block. `404` → that model id is not on your project
+(free-tier ids rotate; check the pricing page and set `GEMINI_MODEL`).
+`429` → quota, `401/403` → key or project problem.
+
 ## Configuration
 
 ```bash
-# Required: https://aistudio.google.com/app/apikey
+# Required — see "Getting a key" above
 GEMINI_API_KEY=AIza...
 
 # Model. Default is a current free-tier Flash-Lite id; older ids such as
 # gemini-2.0-flash-exp were retired and will fail.
 GEMINI_MODEL=gemini-3.5-flash-lite
 GEMINI_FALLBACK_MODELS=gemini-3.6-flash,gemini-3.1-flash-lite
+# other ids that have been free-tier eligible: gemini-3.8-flash, gemini-helium
 
 # Free-tier guard (counted per UTC day, persisted across restarts)
 GEMINI_DAILY_LIMIT=1400
