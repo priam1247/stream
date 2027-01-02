@@ -597,3 +597,47 @@ test('an instant-window failure falls back to the hourly window', async () => {
   assert.equal(sent.length, 0);
   assert.equal(listener._state().bufferedMessages, 1, 'kept for the hourly window');
 });
+
+// ─── Vault vocabulary source ────────────────────────────────────────────────
+test('the vocabulary reads the real vault snapshot from the state store', () => {
+  const jsonStore = bot('lib/jsonStore.js');
+  const SNAPSHOT = path.join(ROOT, 'database', 'vault_snapshot.json');
+  // Same shape commands/paper/index.js writes: [id, hash, name, size, created_at]
+  const payload = JSON.stringify({
+    version: 1,
+    fetchedAt: Date.now(),
+    expected: 3,
+    folders: 0,
+    maxTs: '2026-01-01',
+    files: [
+      [1, 'h1', 'PHYS 1101 Exam 2024.pdf', 100, '2026-01-01'],
+      [2, 'h2', 'PHYS 2201 Exam 2023.pdf', 100, '2026-01-01'],
+      [3, 'h3', 'MATM 4701 Supplementary 2020.pdf', 100, '2026-01-01'],
+    ],
+  });
+
+  try {
+    jsonStore.writeJsonText(SNAPSHOT, payload);
+    vocab._setForTests(null);                       // stop using the injected vocab
+    const built = vocab.getVocab({ refresh: true });
+
+    assert.equal(built.available, true, 'the snapshot must be found through the state store');
+    assert.deepEqual([...built.codes.keys()].sort(), ['MATM', 'PHYS']);
+    assert.deepEqual([...built.codes.get('PHYS').modules].sort(), ['1101', '2201']);
+    assert.match(vocab.digestForPrompt(), /PHYS 1101 2201/);
+    assert.equal(vocab.resolveByModule('4701'), 'MATM');
+  } finally {
+    jsonStore.removeJson(SNAPSHOT);
+    vocab._setForTests(TEST_VOCAB);
+  }
+});
+
+test('a missing snapshot degrades gracefully instead of failing', () => {
+  vocab._setForTests(null);
+  const built = vocab.getVocab({ refresh: true });
+  assert.equal(built.available, false);
+  assert.equal(vocab.digestForPrompt(), '');
+  // With nothing to validate against, a well-formed code is passed through.
+  assert.equal(vocab.resolveCode('PHYS'), 'PHYS');
+  vocab._setForTests(TEST_VOCAB);
+});
