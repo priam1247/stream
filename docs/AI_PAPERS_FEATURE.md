@@ -107,20 +107,29 @@ Only the PDFs. The AI path runs the paper command in **quiet mode**:
 2. Accept the Generative AI terms. A new account gets a **default Cloud project
    and key** automatically; if you already use Google Cloud, import the project
    first (**Dashboard → Projects → Import projects**).
-3. Click **Create API key**, pick the project, name it, then copy the
-   `AIza…` value. Keys created since May 2026 are *auth* keys — bound to a
-   service account and restricted to the Gemini API, which is what you want.
+3. Click **Create API key**, pick the project, name it, then open the key and
+   use **Copy key** — *not* the short value shown in the list, which is a
+   masked preview. A complete key is ~53 characters.
 4. Put it in the bot (never in git — `.env` is ignored):
-   * panel with startup/env variables → `GEMINI_API_KEY=AIza...`
-   * otherwise `.env` next to `index.js` → `GEMINI_API_KEY=AIza...`
+   * panel with startup/env variables → `GEMINI_API_KEY=...`
+   * otherwise `.env` next to `index.js` → `GEMINI_API_KEY=...`
 
-Two things that catch people out:
+**Key formats.** Keys created since May 2026 are *auth keys* and start with
+`AQ.`; older *standard keys* start with `AIza`. Both are fine here — this bot
+calls the native endpoint with the `x-goog-api-key` header, which is the path
+`AQ.` keys are supported on. (They are rejected on the OpenAI-compatible
+`/v1beta/openai` route, which this bot does not use.) The prefix is never
+validated, so a different prefix in future will not break anything.
+
+Things that catch people out:
 
 * a brand-new key can take **up to a minute** to activate; an immediate `401`
   is normal — wait and retry
 * if **Create API key** is greyed out, the Google account needs IAM permission
   on that project (Project Editor), or make a fresh project not tied to an
   organisation
+* copying the masked preview instead of **Copy key** gives a short key that
+  fails with `401` — `npm run check:gemini` now catches that before using it
 
 Smoke-test the key before touching the bot (keep it in the environment):
 

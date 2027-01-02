@@ -49,6 +49,25 @@ function describeKey(key) {
   return `present (${key.slice(0, 4)}…${tail}, ${key.length} chars)`;
 }
 
+/**
+ * Keys issued since May 2026 start with "AQ." (auth keys); older ones with
+ * "AIza" (standard keys). Both work here — the native endpoint accepts either.
+ * The common mistake is copying the masked preview from AI Studio's key LIST
+ * instead of the full value behind "Copy key".
+ */
+function keyShapeProblems(key) {
+  const problems = [];
+  if (/\s/.test(key)) problems.push('contains whitespace or a line break');
+  if (key.length < 30) {
+    problems.push(`only ${key.length} characters — that is the masked preview, use "Copy key" in the key details`);
+  }
+  if (!/^(AQ\.|AIza)/.test(key)) {
+    problems.push('no AQ. or AIza prefix — make sure the whole key was copied');
+  }
+  if (/["']/.test(key)) problems.push('contains quote characters — paste the key value only');
+  return problems;
+}
+
 async function listModels(key) {
   const res = await axios.get(`${API}/models`, {
     params: { pageSize: 100 },
@@ -92,6 +111,17 @@ async function main() {
     line(dim('  https://aistudio.google.com/apikey'));
     return 1;
   }
+
+  // Catch the truncated-copy mistake before spending a request on a 401.
+  const shape = keyShapeProblems(key);
+  if (shape.length) {
+    line();
+    line(`${BAD} The key does not look complete:`);
+    for (const problem of shape) line(`  ${dim('·')} ${problem}`);
+    line(dim('  In AI Studio: API keys → open the key → "Copy key" (the list shows a masked preview).'));
+    return 1;
+  }
+  line(`  ${OK} key format looks complete (AQ. auth key or AIza standard key)`);
 
   // ── 1. key + model availability ───────────────────────────────────────────
   line();
