@@ -390,7 +390,7 @@ async function startService() {
     // Store sock globally for paper queue scheduler
     globalThis.sock = sock;
     
-    // Start paper queue scheduler (processes queue every hour)
+    // Start the AI paper reader: it answers buffered member requests hourly
     const paperListener = require('./lib/paperListener');
     paperListener.startScheduler();
     

@@ -1,295 +1,224 @@
-# 🤖 AI-Powered Paper Request Detection
+# 🤖 AI paper reader (Gemini)
 
-## Overview
+The bot answers past-paper requests from **ordinary group members** who have no
+idea how the bot works. They just talk:
 
-The bot now uses **Google Gemini AI** to intelligently detect paper requests from natural language in group chats. Instead of requiring strict `.paper` commands, students can simply ask for papers in their own words, and the AI will understand and queue the request.
+> **Student:** "guys anyone with phy 1101"
+> **Student:** "share chem 1201 2024 pls"
+> **Student:** "maths 2301?"
 
-## ✨ Features
-
-### 🧠 Smart Detection
-- Understands casual language: "guys share biology 1201", "need chem papers", "got physics 2024?"
-- Handles typos and variations: "biolgy" → BIOL, "chm" → CHEM
-- Uses recent chat context for better understanding
-- 80%+ confidence threshold to avoid false positives
-
-### ⏰ Rate Limiting (Anti-Spam)
-- **Hourly cap**: Max 10 PDFs per group per hour
-- **Daily cap**: Max 30 PDFs per group per day
-- **Queue delay**: Papers sent 1 hour after request (configurable)
-- **Duplicate prevention**: Same user requesting same course within 1 hour is ignored
-
-### 📬 Consolidated Notifications
-- When limit is reached, bot sends ONE message listing all queued requests
-- No spam from multiple bot replies
-- Silent operation for non-paper messages
-
-## 🚀 Setup
-
-### 1. Get Your Free Gemini API Key
-
-1. Go to [Google AI Studio](https://aistudio.google.com/app/apikey)
-2. Sign in with your Google account
-3. Click "Create API Key"
-4. Copy the key (starts with `AIza...`)
-
-**Free tier limits:**
-- ✅ 1,500 requests per day
-- ✅ No credit card required
-- ✅ More than enough for a busy bot
-
-### 2. Configure the Bot
-
-Add to your `.env` file or panel environment variables:
-
-```bash
-GEMINI_API_KEY=AIzaSy...your_key_here...
-```
-
-### 3. (Optional) Customize Rate Limits
-
-```bash
-# Max PDFs per hour per group (default: 10)
-PAPER_MAX_PER_HOUR=10
-
-# Max PDFs per day per group (default: 30)
-PAPER_MAX_PER_DAY=30
-
-# Queue delay in hours (default: 1)
-PAPER_QUEUE_DELAY_HOURS=1
-```
-
-## 💬 How It Works
-
-### Example Conversations
-
-**Student:** "guys share biology 1201"
-
-**Bot:** (detects paper request, queues it)
-> 📜 *Got it!* BIOL 1201 papers will be sent in the next hour.
-> 
-> *Requested by:* @student
-
-**[1 hour later]**
-
-**Bot:** (processes queue, sends papers)
-> 📄 BIOL_1201_Jan2024.pdf
-> 📄 BIOL_1201_June2023.pdf
-> 📄 BIOL_1201_Dec2022.pdf
-> ... (up to 10 most recent)
+Minutes later the PDFs simply arrive. No command, no menu, no confirmation
+line — deliberately, so nobody can tell an AI is behind it and start poking at
+it.
 
 ---
 
-### When Limits Are Reached
+## Who is affected
 
-**Student 1:** "need chem papers"
+| Group member | What happens |
+|---|---|
+| **Owner / linked numbers** | Ignored by the AI path. They type `.paper` and get papers instantly. |
+| **Allowed users** | Same — they know the commands. |
+| **Just members** | Their normal messages are collected and read by Gemini, and real requests are answered for them. |
 
-**Student 2:** "share physics 2024"
+The check is `listenToMessage()` in `lib/paperListener.js`; it re-uses the
+allow-list, so adding someone with `.allow` automatically takes them off the AI
+path.
 
-**Student 3:** "got nurs 2210?"
+## Timing
 
-**Bot:** (after hourly limit reached)
-> 📜 *Papers queued for CHEM*
-> 
-> *Requested by:* @student1
-> 
-> ⏰ *Hourly limit reached* (0/10 PDFs)
-> Your papers will be sent in the next hour.
+Messages are **collected quietly** and read in **one hourly window**, which is
+what keeps the Gemini free tier alive and stops a joke from turning into a spam
+complaint.
 
-**Bot:** (processes remaining requests next hour)
+| When the message arrives | When the papers go out |
+|---|---|
+| Within the first **10 minutes after the bot starts** | Almost immediately (build/verify window) |
+| Any other time | At the next hourly window, tagged to the student who asked |
 
-## 🔧 Technical Details
+Set `PAPER_AI_INSTANT_MINUTES=0` to switch the instant window off in
+production; the bot then stays strictly hourly.
 
-### Components
+Only messages that arrive **while the bot is running** are ever read. There is
+no backfill of older chat history — WhatsApp cannot serve one, and the owner
+asked for it this way.
 
-1. **`lib/geminiAI.js`** - Gemini API integration
-   - Sends messages to Gemini for analysis
-   - Extracts course code, module, year
-   - Tracks daily request count (1,500 limit)
+## What Gemini extracts
 
-2. **`lib/paperQueue.js`** - Queue management
-   - Stores pending requests in `database/paper_queue.json`
-   - Tracks hourly/daily usage in `database/paper_stats.json`
-   - Auto-cleans entries older than 7 days
+Three signals, kept **separate** all the way through (this is what the old
+implementation got wrong — it overwrote the module number with the subject
+code):
 
-3. **`lib/paperListener.js`** - Message listener
-   - Runs on EVERY group message
-   - Calls Gemini AI for detection
-   - Adds to queue if detected
-   - Scheduled job processes queue every hour
+| Signal | Example | Where it ends up |
+|---|---|---|
+| subject | `phy`, `phys`, `physics`, `chm`, `maths`, `matm` | `code` (`PHYS`, `CHEM`, `MATM`) |
+| module | `1101`, `1201`, `2301`, `4701` | `module` |
+| year | `2025`, `2021` | `year` (only if actually written) |
 
-4. **`gateway/handler.js`** - Integration
-   - Calls `paperListener.listenToMessage()` for all group messages
-   - Fire-and-forget (doesn't block command processing)
+`.paper PHYS 1101 2024` is exactly what those three become.
 
-### Message Flow
+### The "big brain" bit
+
+Before each call the prompt is given a digest of the **real vault** (built from
+`database/vault_snapshot.json` by `lib/paperVocab.js`):
 
 ```
-Group Message
-    ↓
-[handler.js] Check if group message
-    ↓
-[handler.js] Call paperListener.listenToMessage()
-    ↓
-[paperListener.js] Extract text + context
-    ↓
-[paperListener.js] Call gemini.detectPaperRequest()
-    ↓
-[geminiAI.js] Send to Gemini API with prompt
-    ↓
-[geminiAI.js] Parse JSON response
-    ↓
-[paperListener.js] If isPaperRequest && confidence >= 0.8
-    ↓
-[paperListener.js] Check cooldown (avoid duplicates)
-    ↓
-[paperListener.js] Check rate limits
-    ↓
-[paperListener.js] Add to queue or send notification
-    ↓
-[Scheduler] Every 1 hour: processQueue()
-    ↓
-[paperQueue.js] Get ready requests
-    ↓
-[paperListener.js] Call paperCommand.execute()
-    ↓
-[Paper Command] Send PDFs to group
+BIOL 1101 1102 1201
+CHEM 1101 1201 2201
+MATM 4701
+PHYS 1101 2201 …
 ```
 
-### Database Files
+So "maths" resolves to whichever of `MATH` / `MATM` the vault actually holds,
+instead of a guess. Anything the model returns is then re-checked locally:
 
-- **`database/paper_queue.json`** - Pending and sent requests
-- **`database/paper_stats.json`** - Hourly/daily usage per group
+* the code must exist in the vault (or be one edit away from exactly one code)
+* the module number must actually appear in the group's messages
+* the year must actually appear in the messages, otherwise it is dropped
+* confidence must be ≥ `GEMINI_MIN_CONFIDENCE` (default `0.75`)
+* a bare number ("share 1201") is only accepted when exactly one vault code
+  owns that module
 
-Both files are auto-created and managed by the bot.
+A hallucination therefore cannot reach the paper command.
 
-## 📊 Monitoring
+## What students see
 
-Check AI usage stats:
+Only the PDFs. The AI path runs the paper command in **quiet mode**:
 
-```javascript
-const gemini = require('./lib/geminiAI');
-console.log(gemini.getUsageStats());
-// { dailyRequests: 123, limit: 1500, remaining: 1377 }
+* no "Searching…", no "📚 CHEM 1101 — 12 papers", no error lines
+* no confirmation text, no ad slot
+* the requester is **tagged once**, in the caption of the first PDF
+
+## Anti-spam rules
+
+| Rule | Default | Setting |
+|---|---|---|
+| PDFs per group per hour | 10 | `PAPER_MAX_PER_HOUR` |
+| PDFs per group per day | 30 | `PAPER_MAX_PER_DAY` |
+| Same course+module+year asked twice in a window | answered once, both students tagged | — |
+| Same file already sent in that group | skipped for 5 days | `PAPER_DEDUPE_DAYS` |
+| Messages buffered per group | 30 (oldest dropped) | — |
+| Gemini calls per window | 6, rest waits | `PAPER_AI_MAX_CALLS_PER_WINDOW` |
+
+## Getting a key
+
+1. Open **<https://aistudio.google.com/apikey>** and sign in with any Google
+   account (AI Studio is 18+).
+2. Accept the Generative AI terms. A new account gets a **default Cloud project
+   and key** automatically; if you already use Google Cloud, import the project
+   first (**Dashboard → Projects → Import projects**).
+3. Click **Create API key**, pick the project, name it, then open the key and
+   use **Copy key** — *not* the short value shown in the list, which is a
+   masked preview. A complete key is ~53 characters.
+4. Put it in the bot (never in git — `.env` is ignored):
+   * panel with startup/env variables → `GEMINI_API_KEY=...`
+   * otherwise `.env` next to `index.js` → `GEMINI_API_KEY=...`
+
+**Key formats.** Keys created since May 2026 are *auth keys* and start with
+`AQ.`; older *standard keys* start with `AIza`. Both are fine here — this bot
+calls the native endpoint with the `x-goog-api-key` header, which is the path
+`AQ.` keys are supported on. (They are rejected on the OpenAI-compatible
+`/v1beta/openai` route, which this bot does not use.) The prefix is never
+validated, so a different prefix in future will not break anything.
+
+Things that catch people out:
+
+* a brand-new key can take **up to a minute** to activate; an immediate `401`
+  is normal — wait and retry
+* if **Create API key** is greyed out, the Google account needs IAM permission
+  on that project (Project Editor), or make a fresh project not tied to an
+  organisation
+* copying the masked preview instead of **Copy key** gives a short key that
+  fails with `401` — `npm run check:gemini` now catches that before using it
+
+Smoke-test the key before touching the bot (keep it in the environment):
+
+```bash
+curl -s -H "x-goog-api-key: $GEMINI_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"contents":[{"parts":[{"text":"Reply with exactly: OK"}]}]}' \
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
 ```
 
-Check queue status:
+Expect a `candidates` block. `404` → that model id is not on your project
+(free-tier ids rotate; check the pricing page and set `GEMINI_MODEL`).
+`429` → quota, `401/403` → key or project problem.
 
-```javascript
-const paperQueue = require('./lib/paperQueue');
-console.log(paperQueue.getSummary());
-// { totalQueued: 5, readyToSend: 2, queueFile: '...' }
+## Configuration
+
+```bash
+# Required — see "Getting a key" above
+GEMINI_API_KEY=AIza...
+
+# Model. Default is a current free-tier Flash-Lite id; older ids such as
+# gemini-2.0-flash-exp were retired and will fail.
+GEMINI_MODEL=gemini-3.5-flash-lite
+GEMINI_FALLBACK_MODELS=gemini-3.6-flash,gemini-3.1-flash-lite
+# other ids that have been free-tier eligible: gemini-3.8-flash, gemini-helium
+
+# Free-tier guard (counted per UTC day, persisted across restarts)
+GEMINI_DAILY_LIMIT=1400
+GEMINI_MIN_CONFIDENCE=0.75
+
+# Rhythm
+PAPER_AI_WINDOW_MINUTES=60
+PAPER_AI_INSTANT_MINUTES=10
 ```
 
-## 🎯 Configuration Options
+### Free tier reality
 
-### Confidence Threshold
+Google's free limits are small and change without notice — Flash models have
+been as low as **20 requests per day** on free projects. The hourly window plus
+batching (one call covers every buffered message from every group) is what
+keeps the bot inside that. If you see `daily_limit` in the logs, switch to a
+Flash-Lite id or lower `PAPER_AI_MAX_CALLS_PER_WINDOW`.
 
-In `lib/geminiAI.js`, line ~80:
+Free-tier prompts may be used by Google to improve their products. On a paid
+key they are not. Worth knowing before pointing this at student messages.
 
-```javascript
-const CONFIDENCE_THRESHOLD = 0.8; // Adjust as needed
+## How it works
+
+```
+member message (no prefix, plain text, group)
+    ↓  gateway/handler.js
+lib/paperListener.js  ── instant window (first 10 min)? ──► read one message ──┐
+    ↓ otherwise                                                               │
+    buffer per group (memory, capped)                                         │
+    ↓ every hour                                                              │
+drain buffers → chunk → lib/geminiAI.js                                       │
+    ↓ systemInstruction: rules + vault digest                                 │
+    ↓ JSON response (code / module / year / confidence)                       │
+validate locally against the vault (lib/paperVocab.js)                        │
+    ↓                                                                         │
+dedupe per group + rate caps ◄────────────────────────────────────────────────┘
+    ↓
+commands/paper/index.js in quiet mode  →  PDFs + @requester tag
 ```
 
-Lower (0.6) = more aggressive detection (may have false positives)  
-Higher (0.9) = more conservative (may miss some requests)
+## Verifying it
 
-### Model Selection
-
-In `config.js`, line ~210:
-
-```javascript
-gemini: {
-  apiKey: env.GEMINI_API_KEY || '',
-  model: env.GEMINI_MODEL || 'gemini-2.0-flash-exp', // Fast and cheap
-},
+```bash
+npm run test:ai     # 33 offline tests: extraction, validation, retries, dedupe
+LOG_LEVEL=debug npm start
 ```
 
-Available models:
-- `gemini-2.0-flash-exp` - Fast, free tier (default)
-- `gemini-1.5-flash` - Older but stable
-- `gemini-1.5-pro` - More accurate, slower
+In the logs:
 
-### Scheduler Interval
-
-In `lib/paperListener.js`, line ~200:
-
-```javascript
-schedulerInterval = setInterval(() => {
-  const sock = global.sock;
-  if (sock) {
-    processQueue(sock);
-  }
-}, 60 * 60 * 1000); // 1 hour (change as needed)
+```
+INFO  paperListener  AI paper reader armed — reading group messages every 60 min (instant for the first 10 min after start)
+INFO  geminiAI       read 7 message(s) → 2 paper request(s) (PHYS 1101, CHEM 1201 2024)
+INFO  paperListener  sent PHYS 1101 to 120363000000000123@g.us for 1 requester(s)
 ```
 
-## 🛡️ Safety Features
+To try it without waiting for the hour, restart the bot and send a request in
+the first ten minutes; or temporarily set `PAPER_AI_WINDOW_MINUTES=5`.
 
-1. **Cooldown System**: Same user requesting same course within 1 hour is ignored
-2. **Confidence Threshold**: Only processes requests with 80%+ confidence
-3. **Rate Limiting**: Prevents spam detection by WhatsApp
-4. **Daily Limit Protection**: Stops at 1,400 requests (leaves buffer before 1,500 limit)
-5. **Error Handling**: Silently logs errors without spamming the chat
-6. **No Response to Non-Paper Messages**: Bot stays silent for regular chat
+## Troubleshooting
 
-## 🚨 Troubleshooting
-
-### "Papers not being detected"
-
-1. Check if `GEMINI_API_KEY` is set:
-   ```bash
-   echo $GEMINI_API_KEY
-   ```
-
-2. Check logs for errors:
-   ```bash
-   grep "Gemini" logs/bot.log
-   ```
-
-3. Verify confidence threshold (may be too high)
-
-### "Papers not being sent"
-
-1. Check queue status:
-   ```javascript
-   const paperQueue = require('./lib/paperQueue');
-   console.log(paperQueue.getSummary());
-   ```
-
-2. Check if scheduler is running:
-   ```bash
-   grep "paper queue scheduler" logs/bot.log
-   ```
-
-3. Check rate limits:
-   ```javascript
-   const paperQueue = require('./lib/paperQueue');
-   console.log(paperQueue.canSendMore(chatId));
-   ```
-
-### "Getting rate limit errors from Gemini"
-
-- You've hit the 1,500 requests/day limit
-- Wait until midnight (UTC) for reset
-- Or upgrade to paid tier
-
-## 📝 Notes
-
-- **AI costs**: Completely free with 1,500 requests/day
-- **Privacy**: Gemini may use your data for training (free tier)
-- **Accuracy**: ~90% accurate for common paper request patterns
-- **Performance**: Adds ~1-2 seconds delay per message (async, doesn't block)
-
-## 🎉 Benefits
-
-✅ **Better UX**: Students don't need to remember exact `.paper` command format  
-✅ **Natural Language**: Works with casual chat, typos, variations  
-✅ **Anti-Spam**: Rate limiting prevents WhatsApp bans  
-✅ **Consolidated**: One notification instead of multiple replies  
-✅ **Free**: No additional costs with Gemini free tier  
-✅ **Scalable**: Handles busy groups with many requests  
-
----
-
-**Created**: 2027-01-01  
-**Version**: 1.0  
-**Author**: ZaFar Bot Team
+| Log line | Meaning / fix |
+|---|---|
+| `GEMINI_API_KEY is not set` | Set the key; nothing is read until then. |
+| `Gemini authentication failed (401/403)` | Key rejected — regenerate it. |
+| `model "…" is not available — trying a fallback` | Your `GEMINI_MODEL` was retired. Set a current id. |
+| `Gemini daily quota reached` | Free-tier quota gone until UTC midnight; messages are held, not lost. |
+| `read N message(s) → 0 paper request(s)` | Either ordinary chat, or the vault digest is empty (run `.refreshpapers` so the snapshot exists). |
+| Papers never appear | Check the group's caps and `PAPER_DEDUPE_DAYS` — the same file is not re-sent inside 5 days. |

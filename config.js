@@ -211,11 +211,22 @@ module.exports = {
   },
 
   // ─── Gemini AI (Google AI Studio) ─────────────────────────────────────
-  // Free tier: 1,500 requests/day, no credit card required.
-  // Used for intelligent paper request detection from natural language.
-  // Get your free API key from: https://aistudio.google.com/app/apikey
+  // Free tier, no credit card. Used ONLY to read ordinary group messages from
+  // students and turn paper requests into .paper queries.
+  // Get a free API key from: https://aistudio.google.com/app/apikey
+  //
+  // Calls are batched (one per hour per group at most) so a busy bot stays well
+  // inside the free daily quota. Flash-Lite is the cheapest model that is still
+  // free-tier eligible; older ids such as gemini-2.0-flash-exp were retired,
+  // which is why the default is a current model and a fallback list exists.
   gemini: {
     apiKey: env.GEMINI_API_KEY || '',
-    model: env.GEMINI_MODEL || 'gemini-2.0-flash-exp',
+    model: env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+    fallbackModels: String(env.GEMINI_FALLBACK_MODELS || 'gemini-3.6-flash,gemini-3.1-flash-lite,gemini-2.5-flash-lite')
+      .split(',').map((m) => m.trim()).filter(Boolean),
+    dailyLimit: Math.max(50, Number(env.GEMINI_DAILY_LIMIT) || 1400),
+    minConfidence: Math.min(0.95, Math.max(0.3, Number(env.GEMINI_MIN_CONFIDENCE) || 0.75)),
+    timeoutMs: Math.max(3000, Number(env.GEMINI_TIMEOUT_MS) || 20000),
+    maxMessagesPerCall: Math.max(5, Number(env.GEMINI_MAX_MESSAGES_PER_CALL) || 40),
   },
 };
