@@ -32,6 +32,12 @@
 
 const env = process.env;
 const list = (raw, fallback = '') => String(raw || fallback).split(',').map(s => s.trim()).filter(Boolean);
+
+// Default disabled providers: all torrent sources. Override with DISABLED_PROVIDERS= in .env
+// or set DISABLED_PROVIDERS= to enable them all.
+if (process.env.DISABLED_PROVIDERS === undefined) {
+  process.env.DISABLED_PROVIDERS = 'torrentio,yts,eztv,nyaa,knaben,solidtorrents,torrentscsv,apibay';
+}
 // Ignore legacy branding in existing environment files without changing access rules.
 const displayName = (raw, fallback) => {
   const value = String(raw || '').trim();
