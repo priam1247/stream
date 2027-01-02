@@ -716,6 +716,11 @@ test('years are not mistaken for modules, and months are not subjects', () => {
   assert.equal(result.module, '1201');
   assert.equal(result.year, '2024');
   assert.deepEqual(harness.modulesIn('chem 1201 in 2024'), ['1201']);
+  // Students run the code into the number.
+  assert.deepEqual(harness.modulesIn('phy1101'), ['1101']);
+  assert.equal(harness.resolve('phy1101 2024', v).module, '1101');
+  assert.equal(harness.resolve('CHEM1201', v).code, 'CHEM');
+  assert.equal(harness.resolve('CHEM1201', v).module, '1201');
 });
 
 test('an unknown subject sends nothing rather than guessing', () => {
