@@ -14,6 +14,7 @@
  *   GEMINI_API_KEY=AIza... node scripts/check-gemini.js
  *   npm run check:gemini                 # reads .env in the project root
  *   node scripts/check-gemini.js --models # only list models, spend no quota
+ *   node scripts/check-gemini.js --codes  # print subject → vault codes, no quota
  *
  * Costs one request from the free daily quota (two with --models).
  * Exit code 0 = working, 1 = something needs fixing.
@@ -25,6 +26,7 @@ const axios = require('axios');
 const config = require('../config');
 const gemini = require('../lib/geminiAI');
 const vocabLib = require('../lib/paperVocab');
+const paperCodes = require('../lib/paperCodes');
 
 const INK = process.stderr.isTTY && !process.env.NO_COLOR;
 const c = (code) => (s) => (INK ? `\x1b[${code}m${s}\x1b[0m` : String(s));
@@ -89,6 +91,7 @@ const SAMPLE = [
 
 async function main() {
   const modelsOnly = process.argv.includes('--models');
+  const codesOnly = process.argv.includes('--codes');
   const key = String(config.gemini?.apiKey || '').trim();
   const model = config.gemini?.model;
 
@@ -104,6 +107,22 @@ async function main() {
   field('vault snapshot', vault.available
     ? `${vault.codes} codes, ${vault.files} files${vault.years ? `, years ${vault.years}` : ''}`
     : yellow('empty — run .refreshpapers so requests match real codes'));
+
+  // ── subject → code harness table (no network, no quota) ──────────────────
+  if (codesOnly || (vault.available && !modelsOnly)) {
+    line();
+    line(bold('Subject → vault code'));
+    const table = paperCodes.report(vocabLib.getVocab());
+    if (!table.length) {
+      line(`  ${WARN} no mapping yet — the vault index is empty, so nothing can be locked in`);
+    } else {
+      for (const row of table) {
+        line(`  ${row.subject.padEnd(16)} ${row.codes.join(', ')}`);
+      }
+      line(dim('  A subject word in a message can only ever resolve to the codes on its row.'));
+    }
+  }
+  if (codesOnly) return vault.available ? 0 : 1;
 
   if (!key) {
     line();
@@ -178,10 +197,15 @@ async function main() {
   line();
   for (const m of SAMPLE) {
     const hit = found.get(m.messageId);
+    const harness = paperCodes.resolve(m.text, vocabLib.getVocab());
     const verdict = hit
-      ? green(`${hit.code}${hit.module ? ` ${hit.module}` : ''}${hit.year ? ` ${hit.year}` : ''} (${hit.confidence})`)
+      ? green(`${hit.code}${hit.module ? ` ${hit.module}` : ''}${hit.year ? ` ${hit.year}` : ''}`) +
+        dim(` ${hit.resolvedBy ? `by ${hit.resolvedBy}` : ''} (${hit.confidence})`)
       : dim('not a paper request');
-    line(`  ${hit ? OK : dim('·')} "${m.text}" → ${verdict}`);
+    const why = harness.code && hit && harness.code !== hit.code
+      ? yellow(` harness wanted ${harness.code}`)
+      : '';
+    line(`  ${hit ? OK : dim('·')} "${m.text}" → ${verdict}${why}`);
   }
 
   const expected = 2;

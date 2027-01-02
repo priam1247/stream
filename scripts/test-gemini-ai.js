@@ -131,27 +131,24 @@ test('an ambiguous bare module number is not guessed', async () => {
   assert.equal(result.requests.length, 0);
 });
 
-test('a code the vault does not hold is rejected', async () => {
-  stubTransport(() => reply([{ m: 'm1', code: 'ZZZZ', module: '1101', confidence: 0.99 }]));
+test('the message decides the code, not the model', async () => {
+  // The model says BIOP for a physics request; the message says "phy".
+  stubTransport(() => reply([{ m: 'm1', code: 'BIOP', module: '1101', confidence: 0.99 }]));
   const result = await gemini.interpretMessages({ messages: [MESSAGES[0]] });
-  assert.equal(result.requests.length, 0);
+  assert.equal(result.requests.length, 1);
+  assert.equal(result.requests[0].code, 'PHYS', 'the subject word wins over the model');
+  assert.equal(result.requests[0].module, '1101');
+  assert.equal(result.requests[0].resolvedBy, 'single_candidate');
 });
 
-test('a one-letter slip is corrected, an ambiguous one is dropped', async () => {
-  stubTransport(() => reply([{ m: 'm1', code: 'CHEMZ', module: '1101', confidence: 0.9 }]));
-  const corrected = await gemini.interpretMessages({ messages: [MESSAGES[0]] });
-  assert.equal(corrected.requests[0]?.code, 'CHEM');
-
-  // MAT is one edit away from both MATH and MATM: guessing would be wrong.
-  stubTransport(() => reply([{ m: 'm1', code: 'MAT', module: '2301', confidence: 0.9 }]));
-  const ambiguous = await gemini.interpretMessages({ messages: [MESSAGES[0]] });
-  assert.equal(ambiguous.requests.length, 0);
-
-  stubTransport(() => reply([{ m: 'm1', code: 'MATM', module: '4701', confidence: 0.9 }]));
-  const exact = await gemini.interpretMessages({
-    messages: [{ chatId: GROUP, sender: STUDENT_A, text: 'matm 4701 exam', messageId: 'm1' }],
+test('a hallucinated code cannot reach a subject the message never mentions', async () => {
+  // Nothing in "lol that exam was brutal" names a subject, so even though the
+  // model proposes CHEM there is no module and no subject to justify it.
+  stubTransport(() => reply([{ m: 'm1', code: 'CHEM', module: '1201', confidence: 0.99 }]));
+  const result = await gemini.interpretMessages({
+    messages: [{ chatId: GROUP, sender: STUDENT_A, text: 'lol that exam was brutal', messageId: 'm1' }],
   });
-  assert.equal(exact.requests[0].code, 'MATM');
+  assert.equal(result.requests.length, 0);
 });
 
 test('a module nobody wrote is not invented', async () => {
@@ -159,7 +156,9 @@ test('a module nobody wrote is not invented', async () => {
   const result = await gemini.interpretMessages({
     messages: [{ chatId: GROUP, sender: STUDENT_A, text: 'anyone with physics papers', messageId: 'm1' }],
   });
-  assert.equal(result.requests.length, 0, 'no module in the message means no module in the query');
+  assert.equal(result.requests.length, 1);
+  assert.equal(result.requests[0].code, 'PHYS');
+  assert.equal(result.requests[0].module, null, 'no module in the message means no module in the query');
 });
 
 test('low-confidence and malformed years are dropped or nulled', async () => {
@@ -640,4 +639,145 @@ test('a missing snapshot degrades gracefully instead of failing', () => {
   // With nothing to validate against, a well-formed code is passed through.
   assert.equal(vocab.resolveCode('PHYS'), 'PHYS');
   vocab._setForTests(TEST_VOCAB);
+});
+
+// ─── Deterministic code harness ─────────────────────────────────────────────
+// The model reads language; these tests pin down that it is never the one
+// deciding which course a subject belongs to.
+const HARNESS_VOCAB = {
+  codes: {
+    PHYS: ['1101', '2201'], BIOL: ['1101', '1201', '2101'], BIOM: ['1301'],
+    BIOP: ['1201', '1401'], CHEM: ['1201', '2201'], CHIM: ['3101'],
+    MATH: ['2301'], MATM: ['4701'], STAT: ['1101'], COMP: ['1101'],
+    NURS: ['2210'], MEDI: ['3101'], PHYM: ['3101', '3102'], GEOG: ['1101'],
+    GEOM: ['1201'],
+    GEOL: ['1101'], HIST: ['1101'], ECON: ['2201'], ACCT: ['1102'],
+    MGTM: ['1201'], LAWS: ['2101'], EDUC: ['1101'], ENGL: ['1101'],
+    COMM: ['1101'], JOUR: ['2101'], SOCI: ['1101'], PSYC: ['1201'],
+    SWRK: ['1101'], ENVS: ['1102'], AGRI: ['1201'], TOUR: ['2101'],
+  },
+  years: ['2019', '2024', '2025'],
+  minYear: '2019',
+  maxYear: '2025',
+};
+
+test('the harness locks each subject word onto the vault spelling', () => {
+  vocab._setForTests(HARNESS_VOCAB);
+  const harness = bot('lib/paperCodes.js');
+  const v = vocab.getVocab();
+
+  const cases = [
+    ['guys anyone with phy 1101', 'PHYS', '1101'],
+    ['phys 2201 please', 'PHYS', '2201'],
+    ['physics 1101 2024', 'PHYS', '1101'],
+    ['share bio 1201', 'BIOL', '1201'],
+    ['biol 1201', 'BIOL', '1201'],
+    ['bio 1301', 'BIOM', '1301'],
+    ['bio 1401', 'BIOP', '1401'],
+    ['chm 1201', 'CHEM', '1201'],
+    ['chimm 3101', 'CHIM', '3101'],          // vault holds CHIM, so CHIM wins
+    ['maths 2301', 'MATH', '2301'],
+    ['matm 4701 exam', 'MATM', '4701'],
+    ['pharm 3101', 'PHYM', '3101'],          // not PHYS, despite the PH prefix
+    ['nurs 2210', 'NURS', '2210'],
+    ['nursng 2210', 'NURS', '2210'],         // typo still lands
+    ['comp 1101', 'COMP', '1101'],
+    ['geog 1101', 'GEOG', '1101'],
+    ['geol 1101', 'GEOL', '1101'],
+    ['mgt 1201', 'MGTM', '1201'],
+    ['law 2101', 'LAWS', '2101'],
+    ['edu 1101', 'EDUC', '1101'],
+    ['agri 1201', 'AGRI', '1201'],
+    ['stats 1101', 'STAT', '1101'],
+  ];
+
+  for (const [text, code, module] of cases) {
+    const result = harness.resolve(text, v);
+    assert.equal(result.code, code, `"${text}" should resolve to ${code} (got ${result.code}, ${result.reason})`);
+    assert.equal(result.module, module, `"${text}" should carry module ${module}`);
+  }
+});
+
+test('the harness leaves ordinary chat alone', () => {
+  vocab._setForTests(HARNESS_VOCAB);
+  const harness = bot('lib/paperCodes.js');
+  const v = vocab.getVocab();
+  for (const text of ['lol that exam was brutal', 'hey guys whats the homework', 'see you tomorrow at 8']) {
+    assert.equal(harness.resolve(text, v).code, null, `"${text}" must not become a course`);
+  }
+});
+
+test('years are not mistaken for modules, and months are not subjects', () => {
+  vocab._setForTests(HARNESS_VOCAB);
+  const harness = bot('lib/paperCodes.js');
+  const v = vocab.getVocab();
+  const result = harness.resolve('chem 1201 2024 papers', v);
+  assert.equal(result.code, 'CHEM');
+  assert.equal(result.module, '1201');
+  assert.equal(result.year, '2024');
+  assert.deepEqual(harness.modulesIn('chem 1201 in 2024'), ['1201']);
+  // Students run the code into the number.
+  assert.deepEqual(harness.modulesIn('phy1101'), ['1101']);
+  assert.equal(harness.resolve('phy1101 2024', v).module, '1101');
+  assert.equal(harness.resolve('CHEM1201', v).code, 'CHEM');
+  assert.equal(harness.resolve('CHEM1201', v).module, '1201');
+});
+
+test('an unknown subject sends nothing rather than guessing', () => {
+  vocab._setForTests(HARNESS_VOCAB);
+  const harness = bot('lib/paperCodes.js');
+  const v = vocab.getVocab();
+  const result = harness.resolve('anyone with quantum 9999', v);
+  assert.equal(result.code, null);
+});
+
+test('the prompt hands the model the narrowed codes to choose from', async () => {
+  vocab._setForTests(HARNESS_VOCAB);
+  const calls = stubTransport(() => reply([]));
+  await gemini.interpretMessages({
+    messages: [{ chatId: GROUP, sender: STUDENT_A, text: 'phy 1101', messageId: 'm1' }],
+  });
+  const payload = JSON.parse(calls[0].body.contents[0].parts[0].text);
+  assert.deepEqual(payload.messages[0].c, ['PHYS']);
+  assert.deepEqual(payload.messages[0].n, ['1101']);
+  assert.match(calls[0].body.systemInstruction.parts[0].text, /your code MUST be one of those values/);
+});
+
+// ─── Rate limiting uses the real PDF count ──────────────────────────────────
+test('the hourly allowance is charged for the PDFs actually sent', async () => {
+  const paper = bot('commands/paper/index.js')[0];
+  listener._setInstantForTests(false);
+  listener._setPaperCommandForTests(null);
+
+  const recorded = [];
+  listener._setQueueForTests({
+    canSendMore: () => ({ canSendHourly: true, canSendDaily: true }),
+    recordSent: (chatId, count) => recorded.push(count),
+  });
+
+  // Fresh file ids: the group's send history is keyed by id, and earlier tests
+  // in this file already answered PHYS 1101 in this group.
+  paper._setVaultFilesForTests([
+    { id: 901, hash: 'h901', name: 'PHT 9999 Exam 2024.pdf', size: 101, created_at: '2026-01-01' },
+    { id: 902, hash: 'h902', name: 'PHT 9999 Exam 2023.pdf', size: 102, created_at: '2026-01-01' },
+    { id: 903, hash: 'h903', name: 'PHT 9999 Exam 2022.pdf', size: 103, created_at: '2026-01-01' },
+  ]);
+  paper._setDownloaderForTests(async () => ({ tmp: '/nonexistent', releaseHold() {} }));
+
+  listener._setGeminiForTests(fakeGemini(() => [{
+    chatId: GROUP, sender: STUDENT_A, senderName: 'A', text: 'pht 9999',
+    messageId: 'w-count', at: Date.now(), code: 'PHT', module: '9999', year: null, confidence: 0.95,
+  }]));
+
+  const sent = [];
+  const sock = { sendMessage: async (chat, body) => { sent.push(body); return { key: { id: 'x' } }; } };
+  await listener.listenToMessage(sock, groupMessage('pht 9999 papers', STUDENT_A, 'w-count'), {
+    from: GROUP, sender: STUDENT_A, pushName: 'A', isSelf: false,
+  });
+  await listener.runWindow(sock);
+  paper._setDownloaderForTests(null);
+  paper._setVaultFilesForTests(null);
+
+  assert.equal(sent.filter((b) => b.document).length, 3);
+  assert.deepEqual(recorded, [3], 'three PDFs sent must charge three, not ten');
 });
